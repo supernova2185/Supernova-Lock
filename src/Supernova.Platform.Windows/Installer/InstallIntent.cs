@@ -1,0 +1,117 @@
+using System.Text.Json;
+
+namespace Supernova.Platform.Windows.Installer;
+
+/// <summary>
+/// 安装 / 卸载意图记录（A3：任何磁盘写操作前先留痕）。安装与卸载共用同一份文件，
+/// 记录执行前状态与已完成步骤，失败时据此逆序回滚。
+/// </summary>
+public sealed class InstallIntent
+{
+    /// <summary>格式版本。</summary>
+    public int Version { get; set; } = 1;
+
+    /// <summary>install 或 uninstall。</summary>
+    public string Kind { get; set; } = "install";
+
+    /// <summary>running / completed / failed。</summary>
+    public string Status { get; set; } = "running";
+
+    /// <summary>创建时间（ISO 8601）。</summary>
+    public string CreatedAt { get; set; } = DateTimeOffset.Now.ToString("O");
+
+    /// <summary>发布目录（仅安装时有效）。</summary>
+    public string SourceDirectory { get; set; } = string.Empty;
+
+    /// <summary>安装目录。</summary>
+    public string InstallDirectory { get; set; } = string.Empty;
+
+    /// <summary>安装/卸载前的程序目录备份位置。</summary>
+    public string BackupDirectory { get; set; } = string.Empty;
+
+    /// <summary>操作前安装目录是否存在。</summary>
+    public bool HadInstallDirectoryBefore { get; set; }
+
+    /// <summary>本次是否请求开启开机自启。</summary>
+    public bool AutoStart { get; set; }
+
+    /// <summary>本次是否请求注册右键菜单。</summary>
+    public bool ContextMenu { get; set; }
+
+    /// <summary>本次是否请求注册触发器关联。</summary>
+    public bool TriggerAssociation { get; set; }
+
+    /// <summary>操作前开机自启是否已开启。</summary>
+    public bool AutoStartWasEnabled { get; set; }
+
+    /// <summary>操作前开机自启命令。</summary>
+    public string? AutoStartCommand { get; set; }
+
+    /// <summary>操作前右键菜单是否已注册。</summary>
+    public bool ContextMenuWasEnabled { get; set; }
+
+    /// <summary>操作前右键一键命令。</summary>
+    public string? ContextMenuCommand { get; set; }
+
+    /// <summary>操作前触发器关联是否已注册。</summary>
+    public bool TriggerWasEnabled { get; set; }
+
+    /// <summary>操作前触发器打开命令。</summary>
+    public string? TriggerCommand { get; set; }
+
+    /// <summary>操作前卸载入口是否存在。</summary>
+    public bool UninstallEntryExisted { get; set; }
+
+    /// <summary>完整步骤列表。</summary>
+    public List<string> Steps { get; set; } = [];
+
+    /// <summary>已成功完成的步骤。</summary>
+    public List<string> CompletedSteps { get; set; } = [];
+
+    /// <summary>失败原因。</summary>
+    public string? Error { get; set; }
+}
+
+/// <summary>意图记录的 JSON 读写：临时文件 + 原子替换。</summary>
+public static class InstallIntentStore
+{
+    private static readonly JsonSerializerOptions _options = new() { WriteIndented = true };
+
+    /// <summary>读取意图；内容损坏时返回 null，由调用方按无意图处理。</summary>
+    public static async Task<InstallIntent?> LoadAsync(string path)
+    {
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return null;
+            }
+
+            var json = await File.ReadAllTextAsync(path);
+            return JsonSerializer.Deserialize<InstallIntent>(json, _options);
+        }
+        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>原子写入意图。</summary>
+    public static async Task SaveAsync(string path, InstallIntent intent)
+    {
+        ArgumentNullException.ThrowIfNull(intent);
+
+        var temp = path + ".tmp";
+        await File.WriteAllTextAsync(temp, JsonSerializer.Serialize(intent, _options));
+        File.Move(temp, path, overwrite: true);
+    }
+
+    /// <summary>删除本软件自己的意图文件。</summary>
+    public static void Delete(string path)
+    {
+        if (File.Exists(path))
+        {
+            File.Delete(path);
+        }
+    }
+}

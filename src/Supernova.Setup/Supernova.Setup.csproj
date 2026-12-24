@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <UseWindowsForms>true</UseWindowsForms>
+    <RootNamespace>Supernova.Setup</RootNamespace>
+    <AssemblyName>Supernova.Setup</AssemblyName>
+    <PlatformTarget>x64</PlatformTarget>
+    <ApplicationIcon>..\Supernova.App\Resources\Supernova.ico</ApplicationIcon>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Supernova.Core\Supernova.Core.csproj" />
+    <ProjectReference Include="..\Supernova.Platform.Windows\Supernova.Platform.Windows.csproj" />
+  </ItemGroup>
+
+</Project>

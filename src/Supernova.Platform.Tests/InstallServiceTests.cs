@@ -1,0 +1,139 @@
+using Supernova.Core.Models;
+using Supernova.Core.Stores;
+using Supernova.Platform.Windows.Installer;
+using Xunit;
+
+namespace Supernova.Platform.Tests;
+
+/// <summary>
+/// 安装 / 卸载服务的隔离测试：使用临时数据目录且不写 HKCU，
+/// 不触碰用户真实账本、注册表与程序目录。
+/// </summary>
+public sealed class InstallServiceTests : IDisposable
+{
+    private readonly string _root;
+    private readonly string _data;
+    private readonly string _source;
+
+    public InstallServiceTests()
+    {
+        _root = Path.Combine(Path.GetTempPath(), "snv-install-test-" + Guid.NewGuid().ToString("N"));
+        _data = Path.Combine(_root, "data");
+        _source = Path.Combine(_root, "source");
+        Directory.CreateDirectory(_data);
+        Directory.CreateDirectory(_source);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            Directory.Delete(_root, recursive: true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // 临时目录清理失败不影响断言结果
+        }
+    }
+
+    [Fact]
+    public async Task 安装卸载往返_清理程序但保留数据目录()
+    {
+        CreateFakeRelease();
+
+        var installed = await InstallService.InstallAsync(
+            _source, new InstallOptions(false, false, false, false), dataDirectory: _data);
+        Assert.True(installed.Success, installed.Message);
+
+        var installDir = InstallService.DirectoryFor(_data);
+        Assert.True(File.Exists(Path.Combine(installDir, "Supernova.UI.exe")));
+        Assert.True(File.Exists(Path.Combine(installDir, "snv.exe")));
+        Assert.True(File.Exists(Path.Combine(installDir, "dependency.dll")));
+        Assert.False(File.Exists(InstallService.IntentFor(_data)));
+
+        var uninstalled = await InstallService.UninstallAsync(dataDirectory: _data, writeRegistry: false);
+        Assert.True(uninstalled.Success, uninstalled.Message);
+        Assert.False(Directory.Exists(installDir));
+        Assert.True(Directory.Exists(_data));
+        Assert.False(File.Exists(InstallService.IntentFor(_data)));
+    }
+
+    [Fact]
+    public void 存在受保护项时阻止卸载()
+    {
+        var store = new LedgerStore(_data);
+        var ledger = store.Load().Ledger;
+        ledger.Items.Add(new ProtectedItem { OriginalPath = Path.Combine(_root, "keep-me") });
+        store.Save(ledger);
+
+        var check = InstallService.CheckUninstall(_data);
+
+        Assert.False(check.CanUninstall);
+        Assert.Single(check.BlockingItems);
+        Assert.Contains("snv recover --all --yes", check.Message);
+    }
+
+    [Fact]
+    public void 路径白名单拒绝前缀相似的越界目录()
+    {
+        var installDir = Path.Combine(_root, "App");
+
+        Assert.True(InstallService.IsPathInsideInstallDirectory(Path.Combine(installDir, "sub", "a.dll"), installDir));
+        Assert.False(InstallService.IsPathInsideInstallDirectory(installDir + "_evil\\a.dll", installDir));
+        Assert.False(InstallService.IsPathInsideInstallDirectory(Path.Combine(_root, "other", "a.dll"), installDir));
+    }
+
+    [Fact]
+    public async Task 意图记录可原子往返()
+    {
+        var path = InstallService.IntentFor(_data);
+        var intent = new InstallIntent
+        {
+            Kind = "install",
+            Status = "running",
+            InstallDirectory = InstallService.DirectoryFor(_data),
+            AutoStart = true,
+            CompletedSteps = ["复制程序文件"],
+        };
+
+        await InstallIntentStore.SaveAsync(path, intent);
+        var loaded = await InstallIntentStore.LoadAsync(path);
+
+        Assert.NotNull(loaded);
+        Assert.Equal("install", loaded.Kind);
+        Assert.True(loaded.AutoStart);
+        Assert.Contains("复制程序文件", loaded.CompletedSteps);
+    }
+
+    [Fact]
+    public async Task 残留运行中意图会在下次安装前回滚()
+    {
+        CreateFakeRelease();
+        var installDir = InstallService.DirectoryFor(_data);
+        Directory.CreateDirectory(installDir);
+        var staleFile = Path.Combine(installDir, "stale.txt");
+        await File.WriteAllTextAsync(staleFile, "old");
+
+        await InstallIntentStore.SaveAsync(InstallService.IntentFor(_data), new InstallIntent
+        {
+            Kind = "install",
+            Status = "running",
+            InstallDirectory = installDir,
+            HadInstallDirectoryBefore = false,
+        });
+
+        var result = await InstallService.InstallAsync(
+            _source, new InstallOptions(false, false, false, false), dataDirectory: _data);
+
+        Assert.True(result.Success, result.Message);
+        Assert.False(File.Exists(staleFile));
+        Assert.True(File.Exists(Path.Combine(installDir, "Supernova.UI.exe")));
+    }
+
+    private void CreateFakeRelease()
+    {
+        File.WriteAllText(Path.Combine(_source, "Supernova.UI.exe"), "ui");
+        File.WriteAllText(Path.Combine(_source, "snv.exe"), "cli");
+        File.WriteAllText(Path.Combine(_source, "dependency.dll"), "lib");
+    }
+}

@@ -1,0 +1,176 @@
+<hc:Window x:Class="Supernova.App.Views.MainWindow"
+           xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+           xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+           xmlns:hc="https://handyorg.github.io/handycontrol"
+           xmlns:core="clr-namespace:Supernova.Core.Models;assembly=Supernova.Core"
+           xmlns:viewModels="clr-namespace:Supernova.App.ViewModels"
+           Title="Supernova Lock — 超新星文件锁"
+           Height="680"
+           Width="1060"
+           MinHeight="460"
+           MinWidth="820"
+           WindowStartupLocation="CenterScreen"
+           Background="{DynamicResource RegionBrush}"
+           Loaded="OnLoaded"
+           Closing="OnClosing">
+    <Window.DataContext>
+        <viewModels:MainViewModel />
+    </Window.DataContext>
+
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- 标题区 -->
+        <DockPanel Grid.Row="0" Margin="0,0,0,12">
+            <TextBlock DockPanel.Dock="Left"
+                       Text="Supernova Lock"
+                       FontSize="22"
+                       FontWeight="Bold"
+                       Foreground="{DynamicResource PrimaryTextBrush}" />
+            <TextBlock DockPanel.Dock="Left"
+                       Margin="10,6,0,0"
+                       FontSize="13"
+                       Text="超新星文件锁 · 隐藏 / 计时锁"
+                       Foreground="{DynamicResource SecondaryTextBrush}" />
+            <Button DockPanel.Dock="Right"
+                    HorizontalAlignment="Right"
+                    Content="刷新"
+                    Width="88"
+                    Margin="8,0,0,0"
+                    Style="{StaticResource ButtonPrimary}"
+                    Click="OnRefreshClick" />
+            <Button DockPanel.Dock="Right"
+                    HorizontalAlignment="Right"
+                    Content="自愈检查"
+                    Width="88"
+                    Margin="8,0,0,0"
+                    Click="OnHealClick" />
+            <Button DockPanel.Dock="Right"
+                    HorizontalAlignment="Right"
+                    Content="主密码设置"
+                    Width="100"
+                    Margin="8,0,0,0"
+                    Click="OnMasterPasswordClick" />
+            <CheckBox DockPanel.Dock="Right"
+                      HorizontalAlignment="Right"
+                      VerticalAlignment="Center"
+                      Margin="8,0,0,0"
+                      Content="右键菜单"
+                      IsChecked="{Binding ContextMenuEnabled}"
+                      Foreground="{DynamicResource PrimaryTextBrush}" />
+            <CheckBox DockPanel.Dock="Right"
+                      HorizontalAlignment="Right"
+                      VerticalAlignment="Center"
+                      Margin="8,0,0,0"
+                      Content="开机自启"
+                      IsChecked="{Binding AutoStartup}"
+                      Foreground="{DynamicResource PrimaryTextBrush}" />
+        </DockPanel>
+
+        <!-- 保护方式 -->
+        <DockPanel Grid.Row="1" Margin="0,0,0,8" LastChildFill="False">
+            <TextBlock DockPanel.Dock="Left"
+                       VerticalAlignment="Center"
+                       Margin="0,0,10,0"
+                       Text="保护方式："
+                       Foreground="{DynamicResource PrimaryTextBrush}" />
+            <ComboBox DockPanel.Dock="Left"
+                      Width="140"
+                      SelectedValue="{Binding Mode}"
+                      SelectedValuePath="Tag">
+                <ComboBoxItem Tag="{x:Static core:ProtectMode.Hidden}" Content="隐藏（搬入保险库）" />
+                <ComboBoxItem Tag="{x:Static core:ProtectMode.HiddenLocked}" Content="隐藏+锁定（打不开）" />
+                <ComboBoxItem Tag="{x:Static core:ProtectMode.Timer}" Content="计时锁（到点解锁）" />
+                <ComboBoxItem Tag="{x:Static core:ProtectMode.ReadOnly}" Content="只读（可看不可改）" />
+                <ComboBoxItem Tag="{x:Static core:ProtectMode.Password}" Content="密码（双击输入密码）" />
+            </ComboBox>
+            <TextBlock DockPanel.Dock="Left"
+                       VerticalAlignment="Center"
+                       Margin="16,0,8,0"
+                       Text="时长（分钟）："
+                       Visibility="{Binding IsTimerMode, Converter={StaticResource Boolean2VisibilityConverter}}"
+                       Foreground="{DynamicResource PrimaryTextBrush}" />
+            <hc:TextBox DockPanel.Dock="Left"
+                        Width="90"
+                        Text="{Binding Minutes}"
+                        Visibility="{Binding IsTimerMode, Converter={StaticResource Boolean2VisibilityConverter}}" />
+        </DockPanel>
+
+        <!-- 拖放区 -->
+        <Border Grid.Row="2"
+                Margin="0,0,0,12"
+                Padding="16"
+                CornerRadius="8"
+                AllowDrop="True"
+                Background="{DynamicResource SecondaryRegionBrush}"
+                BorderBrush="{DynamicResource BorderBrush}"
+                BorderThickness="1"
+                DragOver="OnDragOver"
+                Drop="OnDrop">
+            <TextBlock Text="把文件夹或文件拖到这里 → 按上方选择的保护方式加锁"
+                       Foreground="{DynamicResource SecondaryTextBrush}"
+                       FontSize="13"
+                       HorizontalAlignment="Center" />
+        </Border>
+
+        <!-- 保护清单 -->
+        <DataGrid Grid.Row="3"
+                  x:Name="ItemGrid"
+                  ItemsSource="{Binding Items}"
+                  AutoGenerateColumns="False"
+                  IsReadOnly="True"
+                  CanUserAddRows="False"
+                  HeadersVisibility="Column"
+                  GridLinesVisibility="Horizontal"
+                  SelectionMode="Single"
+                  Background="Transparent"
+                  RowHeaderWidth="0">
+            <DataGrid.Columns>
+                <DataGridTextColumn Header="编号" Binding="{Binding ShortId}" Width="80" />
+                <DataGridTextColumn Header="类型" Binding="{Binding Kind}" Width="60" />
+                <DataGridTextColumn Header="模式" Binding="{Binding ModeText}" Width="70" />
+                <DataGridTextColumn Header="状态" Binding="{Binding State}" Width="70" />
+                <DataGridTextColumn Header="到期时间" Binding="{Binding UnlockAt}" Width="130" />
+                <DataGridTextColumn Header="原路径" Binding="{Binding OriginalPath}" Width="*" />
+                <DataGridTextColumn Header="备注" Binding="{Binding Note}" Width="150" />
+                <DataGridTemplateColumn Header="操作" Width="90">
+                    <DataGridTemplateColumn.CellTemplate>
+                        <DataTemplate>
+                            <Button Content="解锁"
+                                    Padding="10,2"
+                                    Style="{StaticResource ButtonPrimary}"
+                                    IsEnabled="{Binding CanRestore}"
+                                    Tag="{Binding Id}"
+                                    Click="OnRestoreClick" />
+                        </DataTemplate>
+                    </DataGridTemplateColumn.CellTemplate>
+                </DataGridTemplateColumn>
+            </DataGrid.Columns>
+        </DataGrid>
+
+        <!-- 状态栏 -->
+        <DockPanel Grid.Row="4" Margin="0,12,0,0">
+            <TextBlock DockPanel.Dock="Left"
+                       VerticalAlignment="Center"
+                       Foreground="{DynamicResource SecondaryTextBrush}">
+                <Run Text="账本：" />
+                <Run Text="{Binding LedgerPath, Mode=OneWay}" />
+                <Run Text="   条目数：" />
+                <Run Text="{Binding ItemCount, Mode=OneWay}" />
+                <Run Text="   状态：" />
+                <Run Text="{Binding Status, Mode=OneWay}" />
+            </TextBlock>
+            <Button DockPanel.Dock="Right"
+                    HorizontalAlignment="Right"
+                    Content="打开数据目录"
+                    Width="120"
+                    Click="OnOpenDataDirectoryClick" />
+        </DockPanel>
+    </Grid>
+</hc:Window>

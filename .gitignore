@@ -1,0 +1,32 @@
+# 构建输出与中间产物
+[Bb]in/
+[Oo]bj/
+.vs/
+TestResults/
+*.trx
+*.coverage
+*.nupkg
+*.snupkg
+
+# IDE 用户文件
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.vscode/
+
+# Python 原型缓存
+__pycache__/
+*.pyc
+
+# 发布产物（含超过 GitHub 100MB 上限的安装包）
+artifacts/**
+
+# 内部研发 / 协作约束文档（仅本地保留，不上传）
+AGENTS.md
+更新日志/
+归档区/
+01-*.md
+02-*.md
+03-*.md
+04-*.md

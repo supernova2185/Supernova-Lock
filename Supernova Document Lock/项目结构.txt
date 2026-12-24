@@ -1,0 +1,9 @@
+Supernova Document Lock/
+├── main.py              # 入口
+├── setup.py             # 注册右键菜单
+├── requirements.txt     # 依赖
+├── src/
+│   ├── __init__.py
+│   ├── crypto.py        # 加密核心
+│   ├── registry.py      # 注册表操作
+│   └── gui.py           # 界面
