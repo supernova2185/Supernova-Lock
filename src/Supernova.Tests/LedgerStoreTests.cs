@@ -50,8 +50,8 @@ public sealed class LedgerStoreTests : IDisposable
     {
         for (var i = 0; i < 3; i++)
         {
-            var ledger = new Supernova.Core.Models.Ledger();
-            ledger.Items.Add(new Supernova.Core.Models.ProtectedItem { Note = $"第 {i} 版" });
+            var ledger = _store.Load().Ledger;
+            ledger.Items.Add(new Supernova.Core.Models.ProtectedItem { OriginalPath = Path.Combine(_directory, i.ToString()), Note = $"第 {i} 版" });
             _store.Save(ledger);
         }
 
@@ -67,6 +67,7 @@ public sealed class LedgerStoreTests : IDisposable
         _store.Save(ledger);
 
         // 写入第二次产生备份，再破坏主账本
+        ledger.Items[0].Note = "第二版";
         _store.Save(ledger);
         File.WriteAllText(_store.LedgerPath, "这不是 JSON，故意损坏");
 

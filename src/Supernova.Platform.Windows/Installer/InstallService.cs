@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Supernova.Platform.Windows.Files;
 using Supernova.Core.Stores;
 using Supernova.Platform.Windows.Services;
 using Supernova.Platform.Windows.Shell;
@@ -81,7 +82,11 @@ public static class InstallService
     /// </summary>
     public static UninstallCheck CheckUninstall(string? dataDirectory = null)
     {
-        var ledger = new LedgerStore(dataDirectory ?? DataDirectory).Load().Ledger;
+        var data = dataDirectory ?? DataDirectory;
+        var loaded = new LedgerStore(data).Load();
+        if (loaded.Problem != null)
+            return new(false, [loaded.Problem], loaded.Problem);
+        var ledger = loaded.Ledger;
         var blockers = ledger.Items
             .Where(i => !string.IsNullOrWhiteSpace(i.OriginalPath))
             .Select(i => $"{i.Id}：{i.OriginalPath}")
@@ -89,7 +94,7 @@ public static class InstallService
 
         return blockers.Count == 0
             ? new UninstallCheck(true, [], "账本中没有受保护项，可以继续卸载。")
-            : new UninstallCheck(false, blockers, "仍有受保护项，已阻止卸载。请先执行 snv recover --all --yes 还原全部数据。");
+            : new UninstallCheck(false, blockers, "仍有受保护项，已阻止卸载。请先核对条目并逐项恢复。");
     }
 
     /// <summary>执行安装：留痕 → 备份旧程序 → 复制文件 → 注册 HKCU → 清理备份。</summary>
@@ -106,6 +111,8 @@ public static class InstallService
         var uiPath = Path.Combine(installDir, UiName);
         var cliPath = Path.Combine(installDir, CliName);
         var intentPath = IntentFor(data);
+        using var lease = new LedgerStore(data).Enter();
+        var op = Guid.NewGuid().ToString("N");
 
         try
         {
@@ -120,12 +127,18 @@ public static class InstallService
                 }
             }
 
+            if (previousIntent?.Status == "completed" && Directory.Exists(previousIntent.BackupDirectory))
+                return new(false, "存在待核对的旧备份，已停止。");
             if (previousIntent is not null)
             {
                 await DeleteFileAsync(intentPath);
             }
 
-            var source = Path.GetFullPath(sourceDirectory);
+            new LedgerStore(data).RequireHealthy();
+            var source = Path.TrimEndingDirectorySeparator(Path.GetFullPath(sourceDirectory));
+            if (PathGuard.Overlap(source, installDir)) throw new IOException("安装源与目标重叠");
+            ReleaseFiles.Check(source);
+            if (Directory.Exists(installDir)) ReleaseFiles.Check(installDir);
             if (!File.Exists(Path.Combine(source, UiName)) || !File.Exists(Path.Combine(source, CliName)))
             {
                 return new OperationResult(false, "发布目录中缺少 Supernova.UI.exe 或 snv.exe，无法安装。");
@@ -142,7 +155,8 @@ public static class InstallService
                 Status = "running",
                 SourceDirectory = source,
                 InstallDirectory = installDir,
-                BackupDirectory = BackupPath("backup", data),
+                OperationId = op,
+                BackupDirectory = BackupPath(op, data),
                 HadInstallDirectoryBefore = Directory.Exists(installDir),
                 AutoStart = options.WriteRegistry && options.AutoStart,
                 ContextMenu = options.WriteRegistry && options.ContextMenu,
@@ -166,6 +180,7 @@ public static class InstallService
             }
 
             await CopyDirectoryAsync(source, installDir, progress);
+            ReleaseFiles.Check(installDir);
             await MarkStepAsync(intent, "复制程序文件", intentPath);
 
             if (options.WriteRegistry)
@@ -209,26 +224,25 @@ public static class InstallService
                 await MarkStepAsync(intent, "写入卸载入口", intentPath);
             }
 
-            if (Directory.Exists(intent.BackupDirectory))
-            {
-                await DeleteDirectoryAsync(intent.BackupDirectory);
-                progress?.Report("已清理旧版本备份。");
-            }
-
             intent.Status = "completed";
             await InstallIntentStore.SaveAsync(intentPath, intent);
+            if (Directory.Exists(intent.BackupDirectory))
+                await Task.Run(() => ReleaseFiles.Cleanup(intent.BackupDirectory));
             await DeleteFileAsync(intentPath);
             progress?.Report("安装完成。");
             return new OperationResult(true, $"安装完成：{installDir}");
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
-            var failed = await InstallIntentStore.LoadAsync(intentPath);
-            var rollback = failed is null
-                ? new OperationResult(true, "没有需要回滚的步骤。")
-                : await RollbackAsync(failed, intentPath, progress, options.WriteRegistry);
+            InstallIntent? failed;
+            try { failed = await InstallIntentStore.LoadAsync(intentPath); }
+            catch (IOException) { return new(false, "无法核验操作意图，已保留现场，禁止继续。"); }
+            if (failed == null || failed.OperationId != op) return new(false, e.Message);
+            if (failed.Status == "completed")
+                return new(false, $"已提交，备份清理未完成，请保留意图并人工核对：{e.Message}");
+            var rollback = await RollbackAsync(failed, intentPath, progress, options.WriteRegistry);
 
-            if (failed is null || rollback.Success)
+            if (rollback.Success)
             {
                 await DeleteFileAsync(intentPath);
             }
@@ -240,7 +254,7 @@ public static class InstallService
             }
 
             return new OperationResult(false, rollback.Success
-                ? $"安装失败：{e.Message}；已回滚，无残留半成品。"
+                ? $"安装失败：{e.Message}；已回滚，请核对保留的安装副本。"
                 : $"安装失败：{e.Message}；回滚也未成功：{rollback.Message}。请保留 {intentPath} 以便人工恢复。");
         }
     }
@@ -255,6 +269,8 @@ public static class InstallService
         var installDir = DirectoryFor(data);
         var uiPath = Path.Combine(installDir, UiName);
         var intentPath = IntentFor(data);
+        using var lease = new LedgerStore(data).Enter();
+        var op = Guid.NewGuid().ToString("N");
 
         var check = CheckUninstall(data);
         if (!check.CanUninstall)
@@ -280,17 +296,22 @@ public static class InstallService
                 }
             }
 
+            if (previousIntent?.Status == "completed" && Directory.Exists(previousIntent.BackupDirectory))
+                return new(false, "存在待核对的旧备份，已停止。");
             if (previousIntent is not null)
             {
                 await DeleteFileAsync(intentPath);
             }
 
+            if (Directory.Exists(installDir)) ReleaseFiles.Check(installDir);
+            if (!CheckUninstall(data).CanUninstall) throw new IOException("账本状态已变化，卸载中止");
             var intent = new InstallIntent
             {
                 Kind = "uninstall",
                 Status = "running",
                 InstallDirectory = installDir,
-                BackupDirectory = BackupPath("uninstall-backup", data),
+                OperationId = op,
+                BackupDirectory = BackupPath(op, data),
                 HadInstallDirectoryBefore = Directory.Exists(installDir),
                 AutoStartWasEnabled = writeRegistry && StartupService.IsEnabled(),
                 AutoStartCommand = writeRegistry ? StartupService.GetCommand() : null,
@@ -328,26 +349,25 @@ public static class InstallService
 
             await MarkStepAsync(intent, "清理 HKCU 注册", intentPath);
 
-            if (Directory.Exists(intent.BackupDirectory))
-            {
-                await DeleteDirectoryAsync(intent.BackupDirectory);
-                await MarkStepAsync(intent, "删除程序备份", intentPath);
-            }
-
             intent.Status = "completed";
             await InstallIntentStore.SaveAsync(intentPath, intent);
+            if (Directory.Exists(intent.BackupDirectory))
+                await Task.Run(() => ReleaseFiles.Cleanup(intent.BackupDirectory));
             await DeleteFileAsync(intentPath);
             progress?.Report("卸载完成。");
             return new OperationResult(true, "已卸载；账本、日志与保险库数据保持不变。");
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
-            var failed = await InstallIntentStore.LoadAsync(intentPath);
-            var rollback = failed is null
-                ? new OperationResult(true, "没有需要回滚的步骤。")
-                : await RollbackAsync(failed, intentPath, progress, writeRegistry);
+            InstallIntent? failed;
+            try { failed = await InstallIntentStore.LoadAsync(intentPath); }
+            catch (IOException) { return new(false, "无法核验操作意图，已保留现场，禁止继续。"); }
+            if (failed == null || failed.OperationId != op) return new(false, e.Message);
+            if (failed.Status == "completed")
+                return new(false, $"已提交，备份清理未完成，请保留意图并人工核对：{e.Message}");
+            var rollback = await RollbackAsync(failed, intentPath, progress, writeRegistry);
 
-            if (failed is null || rollback.Success)
+            if (rollback.Success)
             {
                 await DeleteFileAsync(intentPath);
             }
@@ -367,12 +387,13 @@ public static class InstallService
     private static string NormalizeDataDirectory(string? dataDirectory)
     {
         var data = string.IsNullOrWhiteSpace(dataDirectory) ? DataDirectory : Path.GetFullPath(dataDirectory);
+        PathGuard.CheckChain(data);
         Directory.CreateDirectory(data);
         return data;
     }
 
     private static string BackupPath(string tag, string data)
-        => Path.Combine(data, $"App.{tag}-{DateTimeOffset.Now:yyyyMMdd-HHmmss}");
+        => Path.Combine(data, $"App.backup-{tag}");
 
     private static async Task MarkStepAsync(InstallIntent intent, string step, string intentPath)
     {
@@ -396,6 +417,19 @@ public static class InstallService
     {
         try
         {
+            var data = Path.GetDirectoryName(intentPath)!;
+            if (!Guid.TryParseExact(intent.OperationId, "N", out _) ||
+                intent.InstallDirectory != DirectoryFor(data) || intent.Kind is not ("install" or "uninstall") ||
+                intent.BackupDirectory != BackupPath(intent.OperationId, data))
+                return new(false, "旧意图或路径无法确认，已保留原目录");
+            PathGuard.CheckChain(intent.InstallDirectory);
+            PathGuard.CheckChain(intent.BackupDirectory);
+            if (Directory.Exists(intent.BackupDirectory)) ReleaseFiles.Check(intent.BackupDirectory);
+            else if (intent.HadInstallDirectoryBefore && !Directory.Exists(intent.InstallDirectory))
+                return new(false, "备份缺失，不能确认回滚");
+            if (intent.HadInstallDirectoryBefore && !Directory.Exists(intent.BackupDirectory)
+                && intent.CompletedSteps.Count > 0)
+                return new(false, "操作中断且备份无法确认，请核对。");
             if (writeRegistry)
             {
                 RestoreStartup(intent);
@@ -409,7 +443,7 @@ public static class InstallService
             {
                 if (Directory.Exists(intent.InstallDirectory))
                 {
-                    await DeleteDirectoryAsync(intent.InstallDirectory);
+                    Directory.Move(intent.InstallDirectory, Path.Combine(data, "App.pending-" + intent.OperationId));
                 }
 
                 await Task.Run(() => Directory.Move(intent.BackupDirectory, intent.InstallDirectory));
@@ -417,8 +451,8 @@ public static class InstallService
             }
             else if (!intent.HadInstallDirectoryBefore && Directory.Exists(intent.InstallDirectory))
             {
-                await DeleteDirectoryAsync(intent.InstallDirectory);
-                progress?.Report("已清理未完成的安装目录。");
+                Directory.Move(intent.InstallDirectory, Path.Combine(data, "App.pending-" + intent.OperationId));
+                progress?.Report("未完成的安装目录已隔离保留。");
             }
 
             intent.Status = "failed";
@@ -504,7 +538,7 @@ public static class InstallService
         Directory.CreateDirectory(target);
         var copied = 0;
 
-        foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
+        foreach (var file in ReleaseFiles.Check(source).Keys.Append(ReleaseFiles.Name).Select(k => Path.Combine(source, k)))
         {
             var relative = Path.GetRelativePath(source, file);
             var destination = Path.Combine(target, relative);
@@ -513,9 +547,11 @@ public static class InstallService
                 throw new IOException($"检测到越界路径，已停止安装：{relative}");
             }
 
+            PathGuard.CheckChain(file);
+            PathGuard.CheckChain(destination);
             Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
             await using var input = File.OpenRead(file);
-            await using var output = File.Create(destination);
+            await using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write);
             await input.CopyToAsync(output);
 
             copied++;
@@ -525,9 +561,6 @@ public static class InstallService
             }
         }
     }
-
-    private static Task DeleteDirectoryAsync(string path)
-        => Task.Run(() => Directory.Delete(path, recursive: true));
 
     private static Task DeleteFileAsync(string path)
         => Task.Run(() =>

@@ -40,7 +40,7 @@ public static class UninstallRegistration
             key.SetValue("DisplayIcon", $"{uiExecutable},0");
             key.SetValue("InstallLocation", directory);
             key.SetValue("UninstallString", $"\"{setup}\" --uninstall");
-            key.SetValue("QuietUninstallString", $"\"{setup}\" --uninstall --yes");
+            key.DeleteValue("QuietUninstallString", throwOnMissingValue: false);
             key.SetValue("NoModify", 1, RegistryValueKind.DWord);
             key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
             return true;

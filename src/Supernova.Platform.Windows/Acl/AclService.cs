@@ -1,3 +1,5 @@
+using Supernova.Core.Models;
+using Supernova.Platform.Windows.Files;
 using System.Security.AccessControl;
 using System.Security.Principal;
 
@@ -31,90 +33,78 @@ public static class AclService
         return security.GetSecurityDescriptorBinaryForm();
     }
 
-    /// <summary>从备份还原安全描述符。</summary>
-    public static void Restore(string path, byte[] backup)
+    private static string Dacl(FileSystemSecurity security) =>
+        security.GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+
+    /// <summary>计算并记录操作前后的权限，在写入意图以后才允许应用。</summary>
+    internal static void Prepare(ProtectedItem item, string path)
     {
-        ArgumentNullException.ThrowIfNull(backup);
-        if (Directory.Exists(path))
+        var security = GetSecurity(path, out var folder);
+        item.AclBackup = Convert.ToBase64String(security.GetSecurityDescriptorBinaryForm());
+        if (item.Mode == ProtectMode.ReadOnly && !folder)
+            item.OriginalAttributes = (int)File.GetAttributes(path);
+        ComputeApplied(item, security, folder);
+    }
+
+    internal static void VerifyLegacy(ProtectedItem item, string path)
+    {
+        if (item.AclBackup == null) throw new IOException("缺少旧版权限基线");
+        var folder = item.Kind == ItemKind.Directory;
+        FileSystemSecurity original = folder ? new DirectorySecurity() : new FileSecurity();
+        original.SetSecurityDescriptorBinaryForm(Convert.FromBase64String(item.AclBackup), AccessControlSections.Access);
+        ComputeApplied(item, original, folder);
+        if (!Matches(item, path)) throw new IOException("旧权限与预期状态不一致，禁止自动迁移");
+    }
+
+    private static void ComputeApplied(ProtectedItem item, FileSystemSecurity security, bool folder)
+    {
+        var rights = item.Mode == ProtectMode.ReadOnly
+            ? FileSystemRights.Write | FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles
+            : FileSystemRights.ReadAndExecute;
+        security.AddAccessRule(new FileSystemAccessRule(
+            WindowsIdentity.GetCurrent().User ?? throw new IOException("当前用户身份不可用"),
+            rights, folder ? InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit : InheritanceFlags.None,
+            PropagationFlags.None, AccessControlType.Deny));
+        item.AppliedAcl = Dacl(security);
+    }
+
+    internal static bool Matches(ProtectedItem item, string path) =>
+        item.AppliedAcl != null && Dacl(GetSecurity(path, out _)) == item.AppliedAcl;
+
+    /// <summary>只在当前 DACL 精确匹配本次预期时转换。外部变更一律保留。</summary>
+    internal static void Transition(ProtectedItem item, string path, bool restore)
+    {
+        PathGuard.Verify(item, path);
+        if (item.AclBackup == null || item.AppliedAcl == null)
+            throw new IOException("缺少权限基线，禁止猜测恢复");
+        var security = GetSecurity(path, out var folder);
+        FileSystemSecurity original = folder ? new DirectorySecurity() : new FileSecurity();
+        original.SetSecurityDescriptorBinaryForm(Convert.FromBase64String(item.AclBackup), AccessControlSections.Access);
+        var before = Dacl(original);
+        var actual = Dacl(security);
+        if (actual != before && actual != item.AppliedAcl)
+            throw new IOException("权限已有外部修改，保留原状并等待核对");
+        var desired = restore ? before : item.AppliedAcl;
+        if (!restore) SetReadOnly(item, path, true);
+        if (actual != desired)
         {
-            var directorySecurity = new DirectorySecurity();
-            directorySecurity.SetSecurityDescriptorBinaryForm(backup);
-            new DirectoryInfo(path).SetAccessControl(directorySecurity);
-            return;
+            security.SetSecurityDescriptorSddlForm(desired, AccessControlSections.Access);
+            Apply(security, path, folder);
         }
-
-        var fileSecurity = new FileSecurity();
-        fileSecurity.SetSecurityDescriptorBinaryForm(backup);
-        new FileInfo(path).SetAccessControl(fileSecurity);
+        if (Dacl(GetSecurity(path, out _)) != desired) throw new IOException("权限回读不一致");
+        if (restore) SetReadOnly(item, path, false);
+        PathGuard.Verify(item, path);
     }
 
-    /// <summary>给当前用户加「拒绝读取与执行」ACE：对象仍在原位可见，但双击会被拒绝访问。</summary>
-    public static void DenyRead(string path)
+    private static void SetReadOnly(ProtectedItem item, string path, bool adding)
     {
-        var security = GetSecurity(path, out var isDirectory);
-        var sid = WindowsIdentity.GetCurrent().User
-                  ?? throw new InvalidOperationException("无法获取当前 Windows 用户 SID");
-
-        var inheritance = isDirectory
-            ? InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit
-            : InheritanceFlags.None;
-
-        var rule = new FileSystemAccessRule(
-            sid,
-            FileSystemRights.ReadAndExecute,
-            inheritance,
-            PropagationFlags.None,
-            AccessControlType.Deny);
-
-        security.AddAccessRule(rule);
-        Apply(security, path, isDirectory);
-    }
-
-    /// <summary>给当前用户加「拒绝写入 / 删除 / 新建」ACE：可浏览内容，但不能改、删、增（只读 F3）。</summary>
-    public static void DenyWrite(string path)
-    {
-        var security = GetSecurity(path, out var isDirectory);
-        var sid = WindowsIdentity.GetCurrent().User
-                  ?? throw new InvalidOperationException("无法获取当前 Windows 用户 SID");
-
-        var inheritance = isDirectory
-            ? InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit
-            : InheritanceFlags.None;
-
-        var rights = FileSystemRights.Write
-                     | FileSystemRights.Delete
-                     | FileSystemRights.DeleteSubdirectoriesAndFiles
-                     | FileSystemRights.CreateFiles
-                     | FileSystemRights.CreateDirectories
-                     | FileSystemRights.WriteAttributes
-                     | FileSystemRights.WriteExtendedAttributes;
-
-        var rule = new FileSystemAccessRule(sid, rights, inheritance, PropagationFlags.None, AccessControlType.Deny);
-        security.AddAccessRule(rule);
-        Apply(security, path, isDirectory);
-    }
-
-    /// <summary>撤销本软件添加的拒绝 ACE（只删当前用户的 Deny 规则，不动其它 ACE）。</summary>
-    public static void RevokeDeny(string path)
-    {
-        var security = GetSecurity(path, out var isDirectory);
-        var current = WindowsIdentity.GetCurrent().User;
-
-        var rules = security.GetAccessRules(includeExplicit: true, includeInherited: false, typeof(SecurityIdentifier));
-        foreach (FileSystemAccessRule rule in rules)
-        {
-            if (rule.AccessControlType != AccessControlType.Deny)
-            {
-                continue;
-            }
-
-            if (current is not null && rule.IdentityReference is SecurityIdentifier sid && sid.Equals(current))
-            {
-                security.RemoveAccessRuleSpecific(rule);
-            }
-        }
-
-        Apply(security, path, isDirectory);
+        if (item.OriginalAttributes is not int original) return;
+        var attrs = File.GetAttributes(path);
+        bool expected = adding || ((FileAttributes)original).HasFlag(FileAttributes.ReadOnly);
+        if (attrs.HasFlag(FileAttributes.ReadOnly) != expected)
+            File.SetAttributes(path, expected ? attrs | FileAttributes.ReadOnly : attrs & ~FileAttributes.ReadOnly);
+        if (File.GetAttributes(path).HasFlag(FileAttributes.ReadOnly) != expected)
+            throw new IOException("只读属性回读不一致");
     }
 
     /// <summary>当前用户是否被拒绝访问（计时锁是否生效）。</summary>

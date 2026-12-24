@@ -1,3 +1,4 @@
+using Supernova.Platform.Windows.Files;
 using Supernova.Core.Models;
 using Supernova.Core.Stores;
 using Supernova.Platform.Windows.Acl;
@@ -10,7 +11,7 @@ namespace Supernova.Platform.Windows.Services;
 /// 防呆准则：
 /// 1) 数据不搬移，只改 ACL —— 任何失败都不会导致数据丢失；
 /// 2) 加锁前备份 ACL，撤销失败时可用备份精确还原；
-/// 3) 「到点必解锁」不依赖软件是否在运行：启动时、心跳时与 CLI 都会做一次到期扫描；
+/// 3) 托盘定时扫描到期项，重启后继续，命令行可手动触发；
 /// 4) 非 NTFS 分区直接拒绝，不做无效加锁。
 /// </summary>
 public sealed class AclLockService
@@ -41,8 +42,11 @@ public sealed class AclLockService
         DateTimeOffset? unlockAt = null,
         string? note = null)
     {
+        using var lease = _store.Enter();
+        ProtectedItem? changed = null;
         try
         {
+            _ledger = _store.RequireHealthy();
             var full = Normalize(path);
             var validation = Validate(full, mode, unlockAt);
             if (validation is not null)
@@ -55,6 +59,7 @@ public sealed class AclLockService
                 return Task.FromResult(OperationResult.Fail("该分区不支持 ACL（仅 NTFS 支持），此保护方式不可用"));
             }
 
+            PathGuard.CheckTarget(full, _ledger, _store.DataDirectory);
             var isDirectory = Directory.Exists(full);
             var item = new ProtectedItem
             {
@@ -66,29 +71,16 @@ public sealed class AclLockService
                 Note = note,
             };
 
-            // 先备份 ACL，再改 ACL，最后落账本：任一步失败都不会留下「锁着但没记录」的状态
-            item.AclBackup = Convert.ToBase64String(AclService.Backup(full));
-
-            if (mode == ProtectMode.Timer)
-            {
-                AclService.DenyRead(full);
-            }
-            else
-            {
-                // 单文件先叠一层只读属性（必须在拒绝写入之前设置，否则自己也会被挡住）：
-                // ACL 的「拒绝删除」可能被父目录的「删除子项」权限绕过，
-                // 而 Windows 的删除接口对带只读属性的文件一律拒绝（弱防护下这层足够）
-                if (!isDirectory)
-                {
-                    var attributes = File.GetAttributes(full);
-                    item.OriginalAttributes = (int)attributes;
-                    File.SetAttributes(full, attributes | FileAttributes.ReadOnly);
-                }
-
-                AclService.DenyWrite(full);
-            }
-
+            item.ObjectId = PathGuard.Identity(full);
+            AclService.Prepare(item, full);
+            item.Begin("lock");
             _ledger.Items.Add(item);
+            _store.Save(_ledger);
+            changed = item;
+            SaveRecovery(item);
+            AclService.Transition(item, full, false);
+            item.State = LockState.Locked;
+            item.Pending = null;
             _store.Save(_ledger);
 
             var message = mode == ProtectMode.Timer
@@ -98,16 +90,23 @@ public sealed class AclLockService
         }
         catch (Exception e)
         {
+            if (changed != null)
+            {
+                var rollback = UnlockInternal(changed, "已撤销未完成的加锁");
+                return Task.FromResult(OperationResult.Fail($"加锁失败：{e.Message}。{rollback.Message}"));
+            }
             var friendly = e is UnauthorizedAccessException or IOException
                 ? $"权限不足或目标被占用：{e.Message}"
                 : e.Message;
-            return Task.FromResult(OperationResult.Fail($"加锁失败（数据未被改动）：{friendly}"));
+            return Task.FromResult(OperationResult.Fail($"加锁失败：{friendly}"));
         }
     }
 
     /// <summary>立即解锁（计时锁不等到期 / 只读恢复可写）。</summary>
     public Task<OperationResult> UnlockAsync(string id)
     {
+        using var lease = _store.Enter();
+        _ledger = _store.RequireHealthy();
         var item = _ledger.Find(id);
         if (item is null)
         {
@@ -120,13 +119,15 @@ public sealed class AclLockService
     /// <summary>修改计时锁到期时间。</summary>
     public Task<OperationResult> ExtendAsync(string id, DateTimeOffset unlockAt)
     {
+        using var lease = _store.Enter();
+        _ledger = _store.RequireHealthy();
         var item = _ledger.Find(id);
         if (item is null)
         {
             return Task.FromResult(OperationResult.Fail("账本中找不到该条目"));
         }
 
-        if (unlockAt <= DateTimeOffset.Now)
+        if (item.Mode != ProtectMode.Timer || unlockAt <= DateTimeOffset.Now)
         {
             return Task.FromResult(OperationResult.Fail("到期时间必须晚于当前时间"));
         }
@@ -139,12 +140,22 @@ public sealed class AclLockService
 
     /// <summary>
     /// 到期扫描：解锁所有已到点的计时锁（只读锁不受影响）。
-    /// 软件启动、托盘心跳、CLI 都要调用它，保证「到点必解锁」不依赖任何常驻进程。
+    /// 由应用级定时器和命令行调用。中断时保留记录以便重试。
     /// </summary>
     public Task<IReadOnlyList<string>> UnlockExpiredAsync(DateTimeOffset? now = null)
     {
+        using var lease = _store.Enter();
+        _ledger = _store.RequireHealthy();
         var current = now ?? DateTimeOffset.Now;
         var messages = new List<string>();
+
+        foreach (var pending in _ledger.Items.Where(i => (i.Mode is ProtectMode.Timer or ProtectMode.ReadOnly)
+                     && i.State == LockState.Migrating && (i.Pending?.StartsWith("unlock:") == true ||
+                         i.Pending?.StartsWith("lock:") == true)).ToList())
+        {
+            var replay = UnlockInternal(_ledger.Find(pending.Id)!, "已恢复中断前的权限");
+            messages.Add((replay.Success ? "✅ " : "❌ ") + replay.Message);
+        }
 
         foreach (var item in _ledger.Items
                      .Where(i => i.Mode == ProtectMode.Timer && i.State == LockState.Locked)
@@ -153,9 +164,7 @@ public sealed class AclLockService
             var unlockAt = ParseUnlockAt(item.UnlockAt);
             if (unlockAt is null)
             {
-                // 到期时间损坏：宁可解锁也不让用户被永久锁住
-                var recovered = UnlockInternal(item, "到期时间无法解析，已按防呆策略解锁");
-                messages.Add((recovered.Success ? "✅ " : "❌ ") + recovered.Message);
+                messages.Add("❌ 到期时间无效，需核对后手动解除");
                 continue;
             }
 
@@ -164,13 +173,8 @@ public sealed class AclLockService
                 continue;
             }
 
-            var result = UnlockInternal(item, $"已到点解锁：{item.OriginalPath}");
+            var result = UnlockInternal(_ledger.Find(item.Id)!, $"已到点解锁：{item.OriginalPath}");
             messages.Add((result.Success ? "✅ " : "❌ ") + result.Message);
-        }
-
-        if (messages.Count > 0)
-        {
-            _store.Save(_ledger);
         }
 
         return Task.FromResult<IReadOnlyList<string>>(messages);
@@ -180,52 +184,48 @@ public sealed class AclLockService
     {
         try
         {
-            if (!File.Exists(item.OriginalPath) && !Directory.Exists(item.OriginalPath))
-            {
-                _ledger.Items.Remove(item);
-                _store.Save(_ledger);
-                return OperationResult.Ok($"目标已不存在，条目已清理：{item.OriginalPath}", item);
-            }
-
-            AclService.RevokeDeny(item.OriginalPath);
-            RestoreAttributes(item);
-
-            // 兜底：撤销失效时用加锁前的备份精确还原
-            if (AclService.IsDenied(item.OriginalPath) && !string.IsNullOrEmpty(item.AclBackup))
-            {
-                AclService.Restore(item.OriginalPath, Convert.FromBase64String(item.AclBackup));
-            }
-
-            item.AclBackup = null;
-            item.OriginalAttributes = null;
+            if (item.Mode is not (ProtectMode.Timer or ProtectMode.ReadOnly))
+                throw new IOException("该项不是原位锁");
+            PathGuard.CheckTarget(item.OriginalPath, _ledger, _store.DataDirectory, item.Id);
+            PathGuard.Verify(item, item.OriginalPath);
+            item.Begin("unlock");
+            _store.Save(_ledger);
+            AclService.Transition(item, item.OriginalPath, true);
+            RemoveRecovery(item);
             _ledger.Items.Remove(item);
             _store.Save(_ledger);
             return OperationResult.Ok(successMessage, item);
         }
         catch (Exception e)
         {
-            item.State = LockState.Failed;
-            item.LastError = e.Message;
-            item.Touch();
-            return OperationResult.Fail($"解锁失败（可用 snv unlock --id {item.Id} 重试）：{e.Message}", item);
+            _ledger = _store.Load().Ledger;
+            return OperationResult.Fail($"解锁失败，已保留恢复信息：{e.Message}", item);
         }
     }
 
-    private static void RestoreAttributes(ProtectedItem item)
-    {
-        if (item.OriginalAttributes is null || !File.Exists(item.OriginalPath))
-        {
-            return;
-        }
+    private string RecoveryPath(ProtectedItem item) =>
+        Path.Combine(_store.DataDirectory, "acl-recovery", item.Id + ".json");
 
-        try
-        {
-            File.SetAttributes(item.OriginalPath, (FileAttributes)item.OriginalAttributes.Value);
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            // 属性还原失败不影响访问权限恢复，忽略
-        }
+    private void SaveRecovery(ProtectedItem item)
+    {
+        var path = RecoveryPath(item);
+        PathGuard.CheckChain(path);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        System.Text.Json.JsonSerializer.Serialize(file, item);
+        file.Flush(true);
+    }
+
+    private void RemoveRecovery(ProtectedItem item)
+    {
+        var path = RecoveryPath(item);
+        PathGuard.CheckChain(path);
+        if (!File.Exists(path)) return;
+        var record = System.Text.Json.JsonSerializer.Deserialize<ProtectedItem>(File.ReadAllText(path));
+        if (record?.Id != item.Id || record.ObjectId != item.ObjectId ||
+            record.OriginalPath != item.OriginalPath || record.AclBackup != item.AclBackup ||
+            record.AppliedAcl != item.AppliedAcl) throw new IOException("权限恢复副本不匹配，已保留");
+        File.Delete(path);
     }
 
     private string? Validate(string path, ProtectMode mode, DateTimeOffset? unlockAt)
@@ -250,7 +250,7 @@ public sealed class AclLockService
             return "到期时间必须晚于当前时间";
         }
 
-        if (path.Contains(VaultLayout.ContainerName, StringComparison.OrdinalIgnoreCase))
+        if (path.Split(Path.DirectorySeparatorChar).Contains(VaultLayout.ContainerName, StringComparer.OrdinalIgnoreCase))
         {
             return "保险库内部对象不可再次保护";
         }

@@ -135,19 +135,17 @@ public sealed class TimerLockTests : IDisposable
     }
 
     [Fact]
-    public async Task UnlockExpiredAsync_到期时间损坏时按防呆策略解锁()
+    public async Task UnlockExpiredAsync_拒绝写入损坏时间并保留原锁()
     {
         var file = Path.Combine(_root, "损坏时间.txt");
         await File.WriteAllTextAsync(file, "宁可解锁");
         var lockResult = await _service.LockAsync(file, ProtectMode.Timer, DateTimeOffset.Now.AddMinutes(10));
 
         lockResult.Item!.UnlockAt = "这不是时间";
-        _store.Save(_service.Ledger);
-
-        var messages = await _service.UnlockExpiredAsync();
-
-        Assert.Single(messages);
-        Assert.Empty(_service.Items);
+        Assert.Throws<IOException>(() => _store.Save(_service.Ledger));
+        Assert.Empty(await _service.UnlockExpiredAsync());
+        Assert.Single(_service.Items);
+        Assert.True((await _service.UnlockAsync(lockResult.Item.Id)).Success);
         Assert.Equal("宁可解锁", await File.ReadAllTextAsync(file));
     }
 

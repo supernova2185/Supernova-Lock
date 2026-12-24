@@ -164,7 +164,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
         ItemCount = Items.Count;
         MasterEnabled = MasterPasswordService.IsEnabled(_vaultService.Ledger);
-        Status = "账本加载正常";
+        Status = _store.Load().Problem ?? "账本加载正常";
     }
 
     /// <summary>启动自愈：修复中间态 + 解锁已到点的计时锁。</summary>
@@ -178,7 +178,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
             messages.AddRange(await _passwordService.RelockExpiredAsync().ConfigureAwait(true));
             messages.AddRange(await _aclService.UnlockExpiredAsync().ConfigureAwait(true));
             Refresh();
-            var failed = messages.Count(m => m.StartsWith("❌"));
+            var failed = messages.Count(m => m.StartsWith("❌") || m.StartsWith("⚠️"));
             Status = messages.Count == 0
                 ? "自愈完成：无需修复"
                 : failed == 0 ? "自愈完成：状态已修正" : $"自愈完成：{failed} 项需人工处理";
@@ -249,25 +249,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         IsBusy = true;
         try
         {
-            var mode = _vaultService.Items.FirstOrDefault(i => i.Id == id)?.Mode;
-            OperationResult result;
-            if (mode == ProtectMode.Password)
-            {
-                // 先把可能存在的临时会话收回保险库，再彻底还原（主界面「解锁」= 完整解除保护）
-                result = await _passwordService.RelockAsync(id).ConfigureAwait(true);
-                if (result.Success)
-                {
-                    _vaultService.Refresh();
-                    result = await _vaultService.RestoreAsync(id).ConfigureAwait(true);
-                }
-            }
-            else
-            {
-                result = mode is ProtectMode.Timer or ProtectMode.ReadOnly
-                    ? await _aclService.UnlockAsync(id).ConfigureAwait(true)
-                    : await _vaultService.RestoreAsync(id).ConfigureAwait(true);
-            }
-
+            var result = await new RecoveryService(_store).RestoreAsync(id).ConfigureAwait(true);
             Refresh();
             Status = result.Message;
             return result;
@@ -377,7 +359,7 @@ public sealed class ItemRow
         OriginalPath = item.OriginalPath,
         Kind = item.Kind == ItemKind.Directory ? "文件夹" : "文件",
         Note = item.Note ?? item.LastError ?? string.Empty,
-        UnlockAt = string.IsNullOrEmpty(item.UnlockAt) ? "-" : item.UnlockAt![..16].Replace("T", " "),
+        UnlockAt = string.IsNullOrEmpty(item.UnlockAt) ? "-" : DateTimeOffset.TryParse(item.UnlockAt, out var time) ? time.ToString("yyyy-MM-dd HH:mm") : "待核对",
         CanRestore = item.Mode is ProtectMode.Hidden or ProtectMode.Timer
                      or ProtectMode.ReadOnly or ProtectMode.HiddenLocked or ProtectMode.Password,
     };

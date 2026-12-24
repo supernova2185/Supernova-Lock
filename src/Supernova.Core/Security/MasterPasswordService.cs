@@ -29,6 +29,19 @@ public sealed class MasterPasswordService
     /// <summary>设置主密码并生成应急恢复码；恢复码仅在此处一次性明文返回给界面展示。</summary>
     public MasterSetupResult Set(Ledger ledger, string password)
     {
+        if (IsEnabled(ledger)) throw new InvalidOperationException("请先验证当前主密码或使用恢复码");
+        return Replace(ledger, password);
+    }
+
+    /// <summary>使用原密码确认变更并轮换恢复码。</summary>
+    public MasterSetupResult Change(Ledger ledger, string current, string password)
+    {
+        if (!Verify(ledger, current)) throw new InvalidOperationException("当前主密码错误");
+        return Replace(ledger, password);
+    }
+
+    private MasterSetupResult Replace(Ledger ledger, string password)
+    {
         ValidatePassword(password);
 
         var salt = PasswordHasher.CreateSalt();
@@ -85,12 +98,14 @@ public sealed class MasterPasswordService
             throw new InvalidOperationException("恢复码错误或尚未配置恢复码");
         }
 
-        return Set(ledger, newPassword);
+        return Replace(ledger, newPassword);
     }
 
     /// <summary>关闭主密码（清空全部派生值；不影响已有的独立密码条目）。</summary>
     public void Remove(Ledger ledger)
     {
+        if (ledger.Items.Any(i => i.PasswordSource == PasswordSource.Master))
+            throw new InvalidOperationException("仍有使用主密码的项目，请先解除这些项目的保护。");
         ledger.Master = new Ledger.MasterConfig();
         _store.Save(ledger);
     }

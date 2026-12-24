@@ -7,7 +7,7 @@ namespace Supernova.Platform.Tests;
 /// <summary>HKCU 右键菜单注册与模式标记解析测试。</summary>
 public sealed class ContextMenuRegistrationTests
 {
-    [Fact]
+    [Fact(Skip = "需要专用 Windows 测试账户，禁止操作日常 HKCU")]
     public void Enable_然后Disable_注册表读写正确()
     {
         // 用户若已注册右键菜单，跳过以避免改动其设置（与开机自启测试同样的保护策略）

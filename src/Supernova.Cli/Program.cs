@@ -19,16 +19,38 @@ internal static class Program
 {
     private static int Main(string[] args)
     {
+        try { return Run(args); }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"操作中止，请保留现场：{ex.Message}");
+            return 1;
+        }
+    }
+
+    private static int Run(string[] args)
+    {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
         SupernovaPaths.EnsureCreated();
         var store = new LedgerStore(SupernovaPaths.DataDirectory);
 
+        if (args.Contains("--password") || args.Contains("--code"))
+        {
+            Console.Error.WriteLine("请使用遮蔽输入，禁止在参数中传递口令或恢复码。");
+            return 2;
+        }
+        var health = store.Load();
+        if (health.Problem != null)
+        {
+            Console.Error.WriteLine(health.Problem);
+            if (args.Length == 0 || args[0] is not ("list" or "status" or "scan" or "help" or "review")) return 1;
+        }
         return args.Length == 0
             ? Help()
             : args[0].ToLowerInvariant() switch
             {
                 "list" => List(store),
                 "status" => Status(store),
+                "review" => Review(store, args),
                 "recover" => Recover(store, args),
                 "protect" => Protect(store, args),
                 "unlock" => Unlock(store, args),
@@ -62,9 +84,9 @@ internal static class Program
               snv timer <路径> --minutes N   计时锁：可见但拒绝访问，到点自动解锁
               snv timer <路径> --at "2026-10-26 18:30"
               snv readonly <路径>        只读：可浏览，不可改 / 删 / 增
-              snv master set|verify|reset|status|remove   主密码与应急恢复码（可加 --password 口令）
-              snv password "<路径>" --source master|independent [--password 口令]
-              snv open --id <id> [--password 口令] [--no-open]  校验密码并临时解锁
+              snv master set|verify|reset|status|remove   主密码与应急恢复码（交互输入）
+              snv password "<路径>" --source master|independent
+              snv open --id <id> [--no-open]  校验密码并临时解锁
               snv relock [--id <id>|--all]  临时会话恢复保护（默认只处理已到点）
               snv register on|off|status   .snvault 触发器文件关联（HKCU）
               snv shell on|off|status      资源管理器右键菜单（HKCU，免管理员）
@@ -72,6 +94,7 @@ internal static class Program
               snv startup on|off|status 开机自启（写 HKCU，免管理员）
               snv unlock --id <id>      解除保护（计时锁立即解锁 / 隐藏搬回原位）
               snv heal                 自愈：修复崩溃留下的中间态
+              snv review [--apply]     核对旧账本，可交互确认迁移
               snv recover --all        将所有受保护项还原到原位
               snv recover --id <id>    还原指定条目
               snv scan <目录>           扫描目录下的保险库容器（只读）
@@ -95,21 +118,27 @@ internal static class Program
         var service = new MasterPasswordService(store);
         var ledger = store.Load().Ledger;
 
+        if (action is "set" or "reset" or "remove")
+        {
+            if (Console.IsInputRedirected || Console.IsOutputRedirected)
+                throw new IOException("主密码变更要求交互式终端，以免恢复码进入重定向输出。");
+            foreach (var item in ledger.Items.Where(i => i.PasswordSource == PasswordSource.Master))
+                Console.WriteLine($"受影响项 {item.Id} {item.OriginalPath}");
+        }
         switch (action)
         {
             case "set":
             {
                 if (MasterPasswordService.IsEnabled(ledger)
-                    && !args.Contains("--yes")
                     && !Confirm("主密码已启用；重设会作废旧恢复码并影响主密码条目。继续？"))
                 {
                     Console.WriteLine("已取消。");
                     return 1;
                 }
 
-                var supplied = ValueOf(args, "--password");
-                var password = supplied ?? ReadPassword("输入新主密码：");
-                var repeat = supplied ?? ReadPassword("再输入一次：");
+                var current = MasterPasswordService.IsEnabled(ledger) ? ReadPassword("输入当前主密码：") : null;
+                var password = ReadPassword("输入新主密码：");
+                var repeat = ReadPassword("再输入一次：");
                 if (string.IsNullOrEmpty(password) || password != repeat)
                 {
                     Console.WriteLine("❌ 两次输入不一致或密码为空。");
@@ -118,7 +147,9 @@ internal static class Program
 
                 try
                 {
-                    var result = service.Set(ledger, password!);
+                    var result = MasterPasswordService.IsEnabled(ledger)
+                        ? service.Change(ledger, current ?? string.Empty, password!)
+                        : service.Set(ledger, password!);
                     Console.WriteLine("✅ 主密码已设置。");
                     Console.WriteLine($"⚠️  应急恢复码：{result.RecoveryCode}");
                     Console.WriteLine("请立即手抄或截图保存到安全位置；忘记主密码后只能用它重设。");
@@ -139,7 +170,7 @@ internal static class Program
                     return 1;
                 }
 
-                var ok = service.Verify(ledger, ValueOf(args, "--password") ?? ReadPassword("输入主密码：") ?? string.Empty);
+                var ok = service.Verify(ledger, ReadPassword("输入主密码：") ?? string.Empty);
                 Console.WriteLine(ok ? "✅ 主密码正确。" : "❌ 主密码错误。");
                 return ok ? 0 : 1;
             }
@@ -152,16 +183,16 @@ internal static class Program
                     return 1;
                 }
 
-                var code = ValueOf(args, "--code") ?? ReadPlain("输入应急恢复码：");
+                var code = ReadPassword("输入应急恢复码：");
                 if (string.IsNullOrWhiteSpace(code))
                 {
                     Console.WriteLine("❌ 恢复码不能为空。");
                     return 2;
                 }
 
-                var suppliedReset = ValueOf(args, "--password");
-                var password = suppliedReset ?? ReadPassword("输入新主密码：");
-                var repeat = suppliedReset ?? ReadPassword("再输入一次：");
+                if (!Confirm("将作废旧主密码和恢复码，确认重设？")) return 1;
+                var password = ReadPassword("输入新主密码：");
+                var repeat = ReadPassword("再输入一次：");
                 if (string.IsNullOrEmpty(password) || password != repeat)
                 {
                     Console.WriteLine("❌ 两次输入不一致或密码为空。");
@@ -195,14 +226,13 @@ internal static class Program
                     return 0;
                 }
 
-                if (!service.Verify(ledger, ValueOf(args, "--password") ?? ReadPassword("输入主密码以确认：") ?? string.Empty))
+                if (!service.Verify(ledger, ReadPassword("输入主密码以确认：") ?? string.Empty))
                 {
                     Console.WriteLine("❌ 主密码错误，未做任何改动。");
                     return 1;
                 }
 
-                if (!args.Contains("--yes")
-                    && !Confirm("关闭主密码后，使用主密码的条目将无法凭密码打开（数据仍可用本工具还原）。继续？"))
+                if (!Confirm("将关闭主密码并作废当前恢复码，继续？"))
                 {
                     Console.WriteLine("已取消。");
                     return 1;
@@ -215,7 +245,7 @@ internal static class Program
 
             default:
                 Console.WriteLine($"主密码：{(MasterPasswordService.IsEnabled(ledger) ? "已启用" : "未启用")}");
-                Console.WriteLine("用法：snv master set | verify | reset --code <恢复码> | status | remove");
+                Console.WriteLine("用法：snv master set | verify | reset | status | remove");
                 return 0;
         }
     }
@@ -226,7 +256,7 @@ internal static class Program
         var path = args.Length > 1 && !args[1].StartsWith("--") ? args[1] : null;
         if (string.IsNullOrWhiteSpace(path))
         {
-            Console.WriteLine("用法：snv password \"<路径>\" --source master|independent [--password 口令]");
+            Console.WriteLine("用法：snv password \"<路径>\" --source master|independent");
             return 2;
         }
 
@@ -253,9 +283,8 @@ internal static class Program
         string? password = null;
         if (source == PasswordSource.Independent)
         {
-            var fromArgument = ValueOf(args, "--password");
-            password = fromArgument ?? ReadPassword("输入独立密码：");
-            var repeat = fromArgument ?? ReadPassword("再输入一次：");
+            password = ReadPassword("输入独立密码：");
+            var repeat = ReadPassword("再输入一次：");
             if (string.IsNullOrWhiteSpace(password) || password != repeat)
             {
                 Console.WriteLine("❌ 两次输入不一致或密码为空。");
@@ -291,11 +320,12 @@ internal static class Program
 
         if (string.IsNullOrWhiteSpace(id))
         {
-            Console.WriteLine("用法：snv open --id <id> | --trigger <触发器路径> [--password 口令] [--no-open]");
+            Console.WriteLine("用法：snv open --id <id> | --trigger <触发器路径> [--no-open]");
             return 2;
         }
 
-        var password = ValueOf(args, "--password") ?? ReadPassword("输入密码：");
+        var password = ReadPassword("输入密码：");
+        ResidentGuard.Ensure();
         var result = service.OpenAsync(id, password ?? string.Empty, launchExplorer: !args.Contains("--no-open"))
             .GetAwaiter().GetResult();
         Console.WriteLine(result.Success ? $"✅ {result.Message}" : $"❌ {result.Message}");
@@ -332,7 +362,7 @@ internal static class Program
             Console.WriteLine(message);
         }
 
-        return messages.Any(m => m.StartsWith("❌")) ? 1 : 0;
+        return messages.Any(m => m.StartsWith("❌") || m.StartsWith("⚠️")) ? 1 : 0;
     }
 
     private static int Register(string[] args)
@@ -409,21 +439,6 @@ internal static class Program
         }
     }
 
-    private static OperationResult RestorePasswordAsync(LedgerStore store, string id)
-    {
-        var service = new PasswordModeService(store);
-        if (service.Ledger.Find(id)?.State == LockState.Unlocked)
-        {
-            var relock = service.RelockAsync(id).GetAwaiter().GetResult();
-            if (!relock.Success)
-            {
-                return relock;
-            }
-        }
-
-        return new VaultService(store).RestoreAsync(id).GetAwaiter().GetResult();
-    }
-
     private static string? ReadPassword(string prompt)
     {
         Console.Write(prompt);
@@ -464,10 +479,30 @@ internal static class Program
         return builder.ToString();
     }
 
-    private static string? ReadPlain(string prompt)
+    private static int Review(LedgerStore store, string[] args)
     {
-        Console.Write(prompt);
-        return Console.ReadLine()?.TrimEnd('\r');
+        var result = store.Load();
+        var ledger = result.Ledger;
+        if (result.SourcePath != store.LedgerPath || ledger.Revision != 0 || ledger.Items.Count == 0)
+        {
+            Console.WriteLine("没有可自动核对的旧版主账本。");
+            return result.Problem == null ? 0 : 1;
+        }
+        bool ok = true;
+        foreach (var item in ledger.Items)
+        {
+            try { Console.WriteLine($"可核对 {item.Id} {item.Mode} {RecoveryService.ReviewLegacy(store, ledger, item)}"); }
+            catch (Exception ex) { ok = false; Console.Error.WriteLine($"待人工处理 {item.Id}：{ex.Message}"); }
+        }
+        if (!ok) return 1;
+        if (!args.Contains("--apply")) return 0;
+        if (Console.IsInputRedirected || !Confirm("已逐项核对文件身份、权限和备份？") ||
+            !Confirm("将备份原账本并绑定当前对象，启用新版保护，继续？")) return 1;
+        using var lease = store.Enter();
+        foreach (var item in ledger.Items) RecoveryService.ReviewLegacy(store, ledger, item);
+        store.CommitReview(ledger);
+        Console.WriteLine("迁移完成。旧账本及备份保存在数据目录的 review-* 子目录。");
+        return 0;
     }
 
     private static int List(LedgerStore store)
@@ -476,6 +511,7 @@ internal static class Program
         var ledger = result.Ledger;
         if (ledger.Items.Count == 0)
         {
+            if (result.Problem != null) return 1;
             Console.WriteLine("（账本为空，暂无受保护项）");
             return 0;
         }
@@ -483,7 +519,7 @@ internal static class Program
         Console.WriteLine($"{"ID",-38} {"模式",-10} {"状态",-8} {"到期",-17} 原路径");
         foreach (var item in ledger.Items)
         {
-            var unlock = string.IsNullOrEmpty(item.UnlockAt) ? "-" : item.UnlockAt![..16].Replace("T", " ");
+            var unlock = string.IsNullOrEmpty(item.UnlockAt) ? "-" : DateTimeOffset.TryParse(item.UnlockAt, out var time) ? time.ToString("yyyy-MM-dd HH:mm") : "待核对";
             Console.WriteLine($"{ShortId(item.Id),-38} {EnumText.ToDisplay(item.Mode),-10} {EnumText.ToDisplay(item.State),-8} {unlock,-17} {item.OriginalPath}");
         }
 
@@ -501,7 +537,7 @@ internal static class Program
         Console.WriteLine($"加载来源：{result.SourcePath ?? "无（首次启动或账本缺失）"}");
         if (result.RecoveredFromBackup)
         {
-            Console.WriteLine("⚠️  主账本损坏，已从备份回退，请尽快执行一次操作以落盘。");
+            Console.WriteLine("⚠️  主账本损坏，已从备份回退，保持只读并核对差异，禁止覆盖原账本。");
         }
 
         Console.WriteLine($"账本版本：{ledger.Version}（支持版本 {Ledger.CurrentVersion}）");
@@ -537,6 +573,7 @@ internal static class Program
             Console.WriteLine($"⚠️  有 {expired} 个计时锁已到期待解锁（执行 snv unlock-expired 或启动主程序）");
         }
 
+        if (result.Problem != null) return 1;
         Console.WriteLine(missing == 0 ? "✅ 未发现数据不可达的条目。" : $"❌ 发现 {missing} 条数据不可达条目。");
         return missing == 0 && expired == 0 ? 0 : 1;
     }
@@ -552,110 +589,34 @@ internal static class Program
             return 2;
         }
 
-        var ledger = store.Load().Ledger;
-        var targets = all
-            ? ledger.Items.Where(i => !string.IsNullOrEmpty(i.VaultPath)).ToList()
-            : ledger.Items.Where(i => string.Equals(i.Id, id, StringComparison.OrdinalIgnoreCase)).ToList();
-
+        if (all && id != null) return 2;
+        var ledger = store.RequireHealthy();
+        var targets = ledger.Items.Where(i => all || string.Equals(i.Id, id, StringComparison.OrdinalIgnoreCase)).ToList();
         if (targets.Count == 0)
         {
             Console.WriteLine("没有符合要求的条目。");
             return 1;
         }
-
-        Console.WriteLine($"将还原 {targets.Count} 个条目到原位（数据在搬运完成前始终保持至少一份可达）：");
         foreach (var item in targets)
         {
-            Console.WriteLine($"  - {item.OriginalPath}");
+            var conflict = item.VaultPath != null && (File.Exists(item.OriginalPath) || Directory.Exists(item.OriginalPath))
+                && (File.Exists(item.VaultPath) || Directory.Exists(item.VaultPath));
+            Console.WriteLine($"{item.Id} {item.Mode} {item.OriginalPath} {item.State} {(conflict ? "位置冲突" : "")}");
         }
+        if (all && (Console.IsInputRedirected || !Confirm("将永久解除上述全部保护。失败项保留，确认范围？") ||
+            !Confirm("已核对路径和后果，继续逐项恢复？"))) return 1;
+        if (!all && !args.Contains("--yes") && !Confirm("确认永久解除此项保护？")) return 1;
 
-        if (!args.Contains("--yes") && !Confirm("确认继续？"))
-        {
-            Console.WriteLine("已取消。");
-            return 1;
-        }
-
-        var mover = new FileMover();
-        var success = 0;
+        int success = 0;
+        var recovery = new RecoveryService(store);
         foreach (var item in targets)
         {
-            try
-            {
-                if (RestoreOne(mover, item))
-                {
-                    success++;
-                    Console.WriteLine($"✅ {item.OriginalPath}");
-                }
-            }
-            catch (Exception e)
-            {
-                item.LastError = e.Message;
-                item.State = LockState.Failed;
-                Console.WriteLine($"❌ {item.OriginalPath}：{e.Message}");
-            }
-
-            item.Touch();
+            var result = recovery.RestoreAsync(item.Id, item).GetAwaiter().GetResult();
+            if (result.Success) success++;
+            Console.WriteLine($"{item.Id} {result.Message}");
         }
-
-        // 只有完全还原成功的条目才从账本移除，失败的保留下来便于再次尝试
-        ledger.Items.RemoveAll(i => i.State != LockState.Failed && string.IsNullOrEmpty(i.VaultPath));
-        store.Save(ledger);
-
         Console.WriteLine($"完成：成功 {success} / 共 {targets.Count}。");
         return success == targets.Count ? 0 : 1;
-    }
-
-    /// <summary>把单个条目从保险库还原到原位。返回是否需要更新账本。</summary>
-    private static bool RestoreOne(FileMover mover, ProtectedItem item)
-    {
-        if (string.IsNullOrEmpty(item.VaultPath))
-        {
-            return false;
-        }
-
-        var originalExists = File.Exists(item.OriginalPath) || Directory.Exists(item.OriginalPath);
-        var vaultExists = File.Exists(item.VaultPath) || Directory.Exists(item.VaultPath);
-
-        if (!vaultExists)
-        {
-            if (originalExists)
-            {
-                item.VaultPath = null;
-                item.State = LockState.Unlocked;
-                return true;
-            }
-
-            throw new IOException("保险库中未找到数据，原位也不存在，请检查账本");
-        }
-
-        if (originalExists)
-        {
-            Console.WriteLine($"⚠️  跳过（原位已存在同名对象）：{item.OriginalPath}");
-            return false;
-        }
-
-        mover.MoveAsync(item.VaultPath, item.OriginalPath, item.Kind == ItemKind.Directory).GetAwaiter().GetResult();
-        item.VaultPath = null;
-        item.State = LockState.Unlocked;
-        item.LastError = null;
-        CleanContainerIfEmpty(item.OriginalPath);
-        return true;
-    }
-
-    private static void CleanContainerIfEmpty(string originalPath)
-    {
-        try
-        {
-            var container = VaultLayout.GetContainerPath(originalPath);
-            if (Directory.Exists(container) && !Directory.EnumerateFileSystemEntries(container).Any())
-            {
-                Directory.Delete(container);
-            }
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            // 容器清理失败不影响数据，忽略
-        }
     }
 
     private static int Protect(LedgerStore store, string[] args)
@@ -702,15 +663,7 @@ internal static class Program
             return 2;
         }
 
-        // 按模式分派：计时锁改的是 ACL，隐藏模式搬的是数据
-        var ledger = store.Load().Ledger;
-        var item = ledger.Find(id);
-        OperationResult result = item?.Mode switch
-        {
-            ProtectMode.Timer or ProtectMode.ReadOnly => new AclLockService(store).UnlockAsync(id).GetAwaiter().GetResult(),
-            ProtectMode.Password => RestorePasswordAsync(store, id),
-            _ => new VaultService(store).RestoreAsync(id).GetAwaiter().GetResult(),
-        };
+        var result = new RecoveryService(store).RestoreAsync(id).GetAwaiter().GetResult();
 
         Console.WriteLine(result.Success ? $"✅ {result.Message}" : $"❌ {result.Message}");
         return result.Success ? 0 : 1;
@@ -750,13 +703,14 @@ internal static class Program
         }
 
         Console.WriteLine($"将要上计时锁：{Path.GetFullPath(path)}");
-        Console.WriteLine($"到期时间：{unlockAt:yyyy-MM-dd HH:mm}（到点自动解锁；软件未运行也会在下次启动/本命令执行时解锁）");
+        Console.WriteLine($"到期时间：{unlockAt:yyyy-MM-dd HH:mm}（需要托盘守护，退出后须重新启动或手动解锁）");
         if (!args.Contains("--yes") && !Confirm("确认继续？"))
         {
             Console.WriteLine("已取消，未做任何改动。");
             return 1;
         }
 
+        ResidentGuard.Ensure();
         var result = new AclLockService(store).LockAsync(path, ProtectMode.Timer, unlockAt).GetAwaiter().GetResult();
         Console.WriteLine(result.Success ? $"✅ {result.Message}" : $"❌ {result.Message}");
         return result.Success ? 0 : 1;
@@ -798,7 +752,7 @@ internal static class Program
             Console.WriteLine(message);
         }
 
-        return messages.Any(m => m.StartsWith("❌")) ? 1 : 0;
+        return messages.Any(m => m.StartsWith("❌") || m.StartsWith("⚠️")) ? 1 : 0;
     }
 
     private static int Startup(string[] args)
@@ -850,7 +804,7 @@ internal static class Program
             Console.WriteLine(message);
         }
 
-        return messages.Any(m => m.StartsWith("❌")) ? 1 : 0;
+        return messages.Any(m => m.StartsWith("❌") || m.StartsWith("⚠️")) ? 1 : 0;
     }
 
     private static int Scan(string[] args)
@@ -862,77 +816,82 @@ internal static class Program
             return 2;
         }
 
-        var found = 0;
-        foreach (var manifestPath in EnumerateManifests(root))
+        int found = 0, unknown = 0;
+        foreach (var manifestPath in EnumerateManifests(Path.GetFullPath(root)))
         {
-            var manifest = VaultManifest.TryRead(manifestPath);
-            if (manifest is null)
+            try
             {
-                continue;
+                var candidate = RecoveryService.InspectManifest(manifestPath);
+                found++;
+                Console.WriteLine($"候选 {candidate.Id} {candidate.Mode} {candidate.OriginalPath}");
             }
-
-            found++;
-            Console.WriteLine($"{manifest.Id}  {EnumText.ToDisplay(manifest.Mode),-10} {manifest.OriginalPath}");
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                unknown++;
+                Console.Error.WriteLine($"待核对 {manifestPath}：{e.Message}");
+            }
         }
-
-        Console.WriteLine(found == 0 ? "未发现任何保险库清单。" : $"共发现 {found} 条可恢复记录。");
-        return 0;
+        Console.WriteLine($"已检查范围内有 {found} 条内容候选，另有 {unknown} 条须人工核对。未写入账本。");
+        return unknown == 0 ? 0 : 1;
     }
 
     private static int Rebuild(LedgerStore store, string[] args)
     {
         var root = args.Length > 1 && !args[1].StartsWith("--") ? args[1] : Directory.GetCurrentDirectory();
-        var autoYes = args.Contains("--yes");
+        root = Path.GetFullPath(root);
 
         var result = store.Load();
         var ledger = result.Ledger;
         var existing = ledger.Items.Select(i => i.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
+        var rejected = 0;
+        var candidates = new List<(string Path, ProtectedItem Item)>();
         var added = 0;
         foreach (var manifestPath in EnumerateManifests(root))
         {
-            var manifest = VaultManifest.TryRead(manifestPath);
-            if (manifest is null || existing.Contains(manifest.Id))
+            ProtectedItem item;
+            try
             {
+                item = RecoveryService.InspectManifest(manifestPath);
+                if (existing.Contains(item.Id)) continue;
+                PathGuard.CheckTarget(item.OriginalPath, ledger, store.DataDirectory);
+            }
+            catch (Exception ex)
+            {
+                rejected++;
+                Console.Error.WriteLine($"待核对 {manifestPath}：{ex.Message}");
                 continue;
             }
-
-            var item = new ProtectedItem
-            {
-                Id = manifest.Id,
-                OriginalPath = manifest.OriginalPath,
-                Kind = manifest.Kind,
-                Mode = manifest.Mode,
-                State = LockState.Locked,
-                CreatedAt = manifest.CreatedAt,
-                Note = "由 snv rebuild 从保险库清单重建",
-            };
-
-            // 保险库中的对象与清单同级
-            var sibling = manifestPath[..^VaultLayout.ManifestSuffix.Length];
-            item.VaultPath = Directory.Exists(sibling) || File.Exists(sibling) ? sibling : null;
-
             ledger.Items.Add(item);
+            candidates.Add((manifestPath, item));
             existing.Add(item.Id);
             added++;
-            Console.WriteLine($"重建：{item.Id}  {item.OriginalPath}");
+            Console.WriteLine($"候选：{item.Id}  {item.OriginalPath}");
         }
 
         if (added == 0)
         {
-            Console.WriteLine("没有需要补充的条目。");
-            return 0;
+            Console.WriteLine("没有可自动补充的条目。");
+            return rejected == 0 ? 0 : 1;
         }
 
-        if (!autoYes && !Confirm($"将向账本补充 {added} 条记录，确认？"))
+        if (!Confirm($"仅用于取回内容，不恢复密码或权限。将补充 {added} 条待恢复记录，确认？"))
         {
             Console.WriteLine("已取消。");
             return 1;
         }
 
+        using var lease = store.Enter();
+        foreach (var candidate in candidates)
+        {
+            var current = RecoveryService.InspectManifest(candidate.Path);
+            if (current.Id != candidate.Item.Id || current.ObjectId != candidate.Item.ObjectId ||
+                current.OriginalPath != candidate.Item.OriginalPath || current.Mode != candidate.Item.Mode)
+                throw new IOException("清单在预览后变化，请重新核对");
+        }
         store.Save(ledger);
         Console.WriteLine($"✅ 已补充 {added} 条。");
-        return 0;
+        return rejected == 0 ? 0 : 1;
     }
 
     private static IEnumerable<string> EnumerateManifests(string root)
@@ -942,6 +901,7 @@ internal static class Program
         while (stack.Count > 0)
         {
             var current = stack.Pop();
+            PathGuard.CheckChain(current);
             foreach (var file in SafeEnumerate(() => Directory.GetFiles(current, "*" + VaultLayout.ManifestSuffix)))
             {
                 yield return file;
@@ -949,7 +909,8 @@ internal static class Program
 
             foreach (var dir in SafeEnumerate(() => Directory.GetDirectories(current)))
             {
-                stack.Push(dir);
+                try { PathGuard.CheckChain(dir); stack.Push(dir); }
+                catch (Exception ex) { Console.Error.WriteLine($"跳过 {dir}：{ex.Message}"); }
             }
         }
     }
@@ -963,6 +924,7 @@ internal static class Program
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
+            Console.Error.WriteLine($"目录未覆盖：{e.Message}");
             return [];
         }
     }

@@ -32,7 +32,7 @@ internal sealed class UninstallForm : Form
             Size = new System.Drawing.Size(510, 78),
             Text = "卸载将删除：安装目录中的程序文件，以及本软件创建的右键菜单、开机自启、触发器关联与卸载入口。\r\n"
                    + "卸载不会删除：账本、日志、保险库中的受保护数据（%LOCALAPPDATA%\\Supernova\\）。\r\n"
-                   + "如果仍有受保护项，卸载会被阻止，请先用 snv recover --all --yes 还原。",
+                   + "如果仍有受保护项，卸载会被阻止，请先核对记录并逐项解除保护。",
         };
         Controls.Add(warning);
 

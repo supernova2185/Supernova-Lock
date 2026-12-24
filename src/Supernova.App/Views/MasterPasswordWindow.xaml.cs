@@ -37,14 +37,20 @@ public partial class MasterPasswordWindow
         var isReset = Action == "reset";
         var isRemove = Action == "remove";
 
-        CodeLabel.Visibility = CodeBox.Visibility = isReset ? Visibility.Visible : Visibility.Collapsed;
-        PasswordBox.IsEnabled = ConfirmBox.IsEnabled = !isRemove;
+        bool changing = Action == "set" && MasterPasswordService.IsEnabled(_ledger);
+        CodeLabel.Text = changing ? "当前主密码" : "应急恢复码";
+        CodeBox.Clear();
+        PasswordBox.Clear();
+        ConfirmBox.Clear();
+        CodeLabel.Visibility = CodeBox.Visibility = isReset || changing ? Visibility.Visible : Visibility.Collapsed;
+        PasswordBox.IsEnabled = true;
+        ConfirmBox.IsEnabled = !isRemove;
         ConfirmLabel.Visibility = ConfirmBox.Visibility = isRemove ? Visibility.Collapsed :
             isReset ? Visibility.Visible : Visibility.Visible;
         PasswordLabel.Text = isRemove ? "输入主密码以确认关闭" : "主密码";
 
         HintText.Text = isRemove
-            ? "关闭后，使用主密码的条目将无法凭密码打开；数据仍可用命令行工具直接还原，不会丢失。"
+            ? "仍有使用主密码的项目时不能关闭。请先解除这些项目的保护。"
             : isReset
                 ? "输入应急恢复码与新主密码。重设成功后旧恢复码立即作废，请保存新恢复码。"
                 : "设置后将生成应急恢复码；忘记主密码时凭它重设。恢复码只显示这一次。";
@@ -54,6 +60,10 @@ public partial class MasterPasswordWindow
     {
         try
         {
+            var affected = _ledger.Items.Where(i => i.PasswordSource == PasswordSource.Master)
+                .Select(i => i.OriginalPath).ToList();
+            if (Action == "remove" && affected.Count != 0)
+                throw new InvalidOperationException("请先解除以下项目的保护：\n" + string.Join("\n", affected));
             if (Action == "remove")
             {
                 if (!_service.Verify(_ledger, PasswordBox.Password))
@@ -62,7 +72,7 @@ public partial class MasterPasswordWindow
                     return;
                 }
 
-                if (MessageBox.Show(this, "确认关闭主密码？使用主密码的条目将无法凭密码打开（数据不会丢失）。",
+                if (MessageBox.Show(this, "确认关闭主密码并作废当前恢复码？",
                         "Supernova Lock — 二次确认", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
                 {
                     return;
@@ -79,8 +89,13 @@ public partial class MasterPasswordWindow
                     return;
                 }
 
+                bool changing = MasterPasswordService.IsEnabled(_ledger);
+                if (changing && MessageBox.Show(this,
+                    "此操作会作废旧密码及恢复码。确认更改？\n受影响的项目：\n" + string.Join("\n", affected),
+                    "确认修改", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
                 var result = Action == "reset"
-                    ? _service.ResetWithRecoveryCode(_ledger, CodeBox.Text.Trim(), PasswordBox.Password)
+                    ? _service.ResetWithRecoveryCode(_ledger, CodeBox.Password.Trim(), PasswordBox.Password)
+                    : changing ? _service.Change(_ledger, CodeBox.Password, PasswordBox.Password)
                     : _service.Set(_ledger, PasswordBox.Password);
 
                 MessageBox.Show(this,

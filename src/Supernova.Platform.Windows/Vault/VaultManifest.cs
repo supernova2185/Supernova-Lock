@@ -13,6 +13,10 @@ public sealed class VaultManifest
 
     public string OriginalPath { get; set; } = string.Empty;
 
+    /// <summary>对应保护对象的文件身份。</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? ObjectId { get; set; }
+
     public string Name { get; set; } = string.Empty;
 
     public ItemKind Kind { get; set; }
@@ -24,6 +28,7 @@ public sealed class VaultManifest
     public static VaultManifest FromItem(ProtectedItem item) => new()
     {
         Id = item.Id,
+        ObjectId = item.LegacyManifest ? null : item.ObjectId,
         OriginalPath = item.OriginalPath,
         Name = Path.GetFileName(Path.TrimEndingDirectorySeparator(item.OriginalPath)),
         Kind = item.Kind,

@@ -21,6 +21,7 @@ public static class TriggerFile
         ArgumentException.ThrowIfNullOrWhiteSpace(triggerPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
 
+        Files.PathGuard.CheckChain(triggerPath);
         if (File.Exists(triggerPath))
         {
             var existing = TryReadId(triggerPath);
@@ -28,10 +29,15 @@ public static class TriggerFile
             {
                 throw new IOException($"触发器路径已存在非本软件文件，拒绝覆盖：{triggerPath}");
             }
+            return;
         }
 
         var json = JsonSerializer.Serialize(new TriggerContent { Id = id });
-        File.WriteAllText(triggerPath, json);
+        using (var file = new FileStream(triggerPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+            file.Write(System.Text.Encoding.UTF8.GetBytes(json));
+            file.Flush(true);
+        }
 
         try
         {
@@ -71,9 +77,10 @@ public static class TriggerFile
             return;
         }
 
-        if (string.Equals(TryReadId(triggerPath), id, StringComparison.OrdinalIgnoreCase))
-        {
-            File.Delete(triggerPath);
-        }
+        Files.PathGuard.CheckChain(triggerPath);
+        if (!string.Equals(TryReadId(triggerPath), id, StringComparison.OrdinalIgnoreCase) ||
+            File.ReadAllText(triggerPath) != JsonSerializer.Serialize(new TriggerContent { Id = id }))
+            throw new IOException("触发器已改变，拒绝清理");
+        File.Delete(triggerPath);
     }
 }

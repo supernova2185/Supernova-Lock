@@ -46,7 +46,7 @@ public static class StartupService
         try
         {
             var command = string.IsNullOrWhiteSpace(executablePath)
-                ? Environment.ProcessPath
+                ? Shell.UiExecutableResolver.Resolve()
                 : executablePath;
 
             if (string.IsNullOrWhiteSpace(command))
@@ -55,7 +55,7 @@ public static class StartupService
             }
 
             using var key = Registry.CurrentUser.CreateSubKey(RunKeyPath);
-            key.SetValue(ValueName, $"\"{command}\"");
+            key.SetValue(ValueName, $"\"{command}\" --startup");
             return new OperationResult(true, $"已开启开机自启：{command}");
         }
         catch (Exception e) when (e is System.Security.SecurityException or UnauthorizedAccessException or IOException)

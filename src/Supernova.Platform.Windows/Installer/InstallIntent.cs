@@ -8,6 +8,9 @@ namespace Supernova.Platform.Windows.Installer;
 /// </summary>
 public sealed class InstallIntent
 {
+    /// <summary>约束备份和回滚目录的操作标识。</summary>
+    public string OperationId { get; set; } = string.Empty;
+
     /// <summary>格式版本。</summary>
     public int Version { get; set; } = 1;
 
@@ -77,22 +80,19 @@ public static class InstallIntentStore
 {
     private static readonly JsonSerializerOptions _options = new() { WriteIndented = true };
 
-    /// <summary>读取意图；内容损坏时返回 null，由调用方按无意图处理。</summary>
+    /// <summary>读取意图；内容损坏时阻止自动回滚。</summary>
     public static async Task<InstallIntent?> LoadAsync(string path)
     {
         try
         {
-            if (!File.Exists(path))
-            {
-                return null;
-            }
-
+            Files.PathGuard.CheckChain(path);
             var json = await File.ReadAllTextAsync(path);
-            return JsonSerializer.Deserialize<InstallIntent>(json, _options);
+            return JsonSerializer.Deserialize<InstallIntent>(json, _options) ?? throw new IOException("意图为空");
         }
+        catch (FileNotFoundException) { return null; }
         catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException)
         {
-            return null;
+            throw new IOException("安装意图无法读取，保留现场，请人工核对", e);
         }
     }
 
@@ -101,8 +101,12 @@ public static class InstallIntentStore
     {
         ArgumentNullException.ThrowIfNull(intent);
 
-        var temp = path + ".tmp";
-        await File.WriteAllTextAsync(temp, JsonSerializer.Serialize(intent, _options));
+        var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        await using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+            await JsonSerializer.SerializeAsync(stream, intent, _options);
+            stream.Flush(true);
+        }
         File.Move(temp, path, overwrite: true);
     }
 

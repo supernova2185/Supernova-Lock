@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Input;
-using System.Windows.Threading;
 
 // 同时启用 WPF 与 WinForms（托盘需要 NotifyIcon），此处消解同名类型的二义性
 using DragEventArgs = System.Windows.DragEventArgs;
@@ -19,19 +18,13 @@ namespace Supernova.App.Views;
 /// <summary>主窗口：拖放加锁（隐藏 / 计时锁）、清单展示与解锁操作（M3）。</summary>
 public partial class MainWindow
 {
-    private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(10);
 
     private readonly MainViewModel _viewModel;
-
-    private readonly DispatcherTimer _heartbeat;
 
     public MainWindow()
     {
         InitializeComponent();
         _viewModel = (MainViewModel)DataContext;
-        _heartbeat = new DispatcherTimer { Interval = HeartbeatInterval };
-        _heartbeat.Tick += OnHeartbeat;
-        _heartbeat.Start();
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
@@ -42,22 +35,6 @@ public partial class MainWindow
         {
             MessageBox.Show(this, string.Join(Environment.NewLine, messages), "Supernova Lock — 自愈结果",
                 MessageBoxButton.OK, MessageBoxImage.Warning);
-        }
-    }
-
-    /// <summary>心跳：解锁已到点的计时锁（到点必解锁，不依赖用户操作）。</summary>
-    private async void OnHeartbeat(object? sender, EventArgs e)
-    {
-        if (_viewModel.IsBusy)
-        {
-            return;
-        }
-
-        var messages = await _viewModel.UnlockExpiredAsync();
-        if (messages.Count > 0)
-        {
-            MessageBox.Show(this, string.Join(Environment.NewLine, messages), "Supernova Lock — 定时事件",
-                MessageBoxButton.OK, MessageBoxImage.Information);
         }
     }
 
@@ -192,9 +169,4 @@ public partial class MainWindow
         }
     }
 
-    protected override void OnClosed(EventArgs e)
-    {
-        _heartbeat.Stop();
-        base.OnClosed(e);
-    }
 }

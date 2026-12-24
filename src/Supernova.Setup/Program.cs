@@ -18,6 +18,13 @@ internal static class Program
         var quiet = args.Any(a => a.Equals("--yes", StringComparison.OrdinalIgnoreCase));
         var relocated = args.Any(a => a.Equals("--relocated", StringComparison.OrdinalIgnoreCase));
 
+        if (uninstall && quiet)
+        {
+            // 卸载必须经过可见的后果说明与独立确认。
+            Environment.ExitCode = 2;
+            return;
+        }
+
         // 从安装目录自卸载时，exe 会锁住自己的目录；先复制到临时目录再执行，结束后由 cmd 清理临时副本
         if (uninstall && !relocated && TryRelocate(args))
         {

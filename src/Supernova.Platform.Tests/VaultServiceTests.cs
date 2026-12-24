@@ -151,7 +151,7 @@ public sealed class VaultServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task HealAsync_数据在原位时清理无效条目()
+    public async Task HealAsync_数据在原位但身份无法核实时保留条目()
     {
         var target = Path.Combine(_root, "已在原位");
         Directory.CreateDirectory(target);
@@ -171,6 +171,6 @@ public sealed class VaultServiceTests : IDisposable
         var messages = await _service.HealAsync();
 
         Assert.Single(messages);
-        Assert.Empty(_service.Items);
+        Assert.Single(_service.Items);
     }
 }

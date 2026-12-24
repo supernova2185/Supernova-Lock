@@ -21,6 +21,10 @@ namespace Supernova.App;
 /// <summary>应用程序入口：托盘常驻 + 主窗口生命周期管理。</summary>
 public partial class App : Application
 {
+    private readonly System.Windows.Threading.DispatcherTimer _heartbeat = new() { Interval = TimeSpan.FromSeconds(10) };
+    private EventWaitHandle? _ready;
+    private bool _scanning;
+    private string? _lastWarning;
     private TrayIcon? _trayIcon;
 
     private MainWindow? _mainWindow;
@@ -28,7 +32,23 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        DispatcherUnhandledException += (_, error) =>
+        {
+            if (error.Exception is IOException or UnauthorizedAccessException)
+            {
+                MessageBox.Show(error.Exception.Message, "操作未完成，请核对账本");
+                error.Handled = true;
+            }
+        };
         SupernovaPaths.EnsureCreated();
+        var initial = new LedgerStore(SupernovaPaths.DataDirectory);
+        initial.InitializeIfNew();
+        if (initial.Load().Problem is string problem)
+        {
+            MessageBox.Show(problem, "账本只读，已暂停自动操作");
+            Shutdown();
+            return;
+        }
 
         // 关闭窗口不退出进程：守护继续负责到期解锁，只有托盘菜单「退出」才真正结束
         ShutdownMode = ShutdownMode.OnExplicitShutdown;
@@ -68,6 +88,11 @@ public partial class App : Application
             // 注册失败不影响主程序；用户可通过 CLI `snv register on` 手动补注册
         }
 
+        _heartbeat.Tick += OnUnlockExpiredRequested;
+        _heartbeat.Start();
+        _ready = ResidentGuard.Ready();
+        OnUnlockExpiredRequested(this, EventArgs.Empty);
+
         // 开机自启时静默驻留托盘，不弹主窗口
         if (!e.Args.Contains("--startup"))
         {
@@ -100,10 +125,27 @@ public partial class App : Application
 
     private async void OnUnlockExpiredRequested(object? sender, EventArgs e)
     {
-        var store = new LedgerStore(SupernovaPaths.DataDirectory);
-        var messages = new List<string>(await new AclLockService(store).UnlockExpiredAsync());
-        messages.AddRange(await new PasswordModeService(store).RelockExpiredAsync());
-        _trayIcon?.ShowBalloon(messages.Count == 0 ? "没有已到点的计时锁或密码会话。" : string.Join("\n", messages));
+        if (_scanning) return;
+        _scanning = true;
+        try
+        {
+            var store = new LedgerStore(SupernovaPaths.DataDirectory);
+            var messages = new List<string>(await new AclLockService(store).UnlockExpiredAsync());
+            messages.AddRange(await new PasswordModeService(store).RelockExpiredAsync());
+            if (messages.Count > 0)
+            {
+                _trayIcon?.ShowBalloon(string.Join("\n", messages));
+                if (_mainWindow?.DataContext is MainViewModel vm) vm.Refresh();
+            }
+            else if (sender is TrayIcon) _trayIcon?.ShowBalloon("没有到期项目。");
+            _lastWarning = null;
+        }
+        catch (Exception ex)
+        {
+            if (_lastWarning != ex.Message) _trayIcon?.ShowBalloon($"检查到期项目失败：{ex.Message}");
+            _lastWarning = ex.Message;
+        }
+        finally { _scanning = false; }
     }
 
     /// <summary>双击触发器：弹本软件密码框，校验通过后临时解锁并打开目标。</summary>
@@ -116,7 +158,7 @@ public partial class App : Application
             var id = service.FindIdByTrigger(triggerPath);
             if (string.IsNullOrWhiteSpace(id))
             {
-                MessageBox.Show("无法识别该触发器，或账本中已无对应记录。仍可使用命令行工具 snv recover --all 还原数据。",
+                MessageBox.Show("无法识别该触发器，或账本中已无对应记录。请先用 snv status 和 snv list 核对条目，保留触发器与保险库。",
                     "Supernova Lock", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
@@ -135,6 +177,7 @@ public partial class App : Application
                 return;
             }
 
+            ResidentGuard.Ensure();
             var result = service.OpenAsync(id, prompt.Password).GetAwaiter().GetResult();
             if (!result.Success)
             {
@@ -150,7 +193,7 @@ public partial class App : Application
     /// <summary>右键菜单静默执行保护：完成后托盘气泡提示，延时退出让提示可见。</summary>
     private static void HandleShellProtect(string modeToken, string path)
     {
-        WriteShellLog($"收到右键保护请求：mode={modeToken}, path={path}");
+        WriteShellLog("收到右键保护请求");
         var tray = new TrayIcon();
         try
         {
@@ -197,14 +240,15 @@ public partial class App : Application
                 password = setup.Password;
             }
 
+            if (mode == ProtectMode.Timer) ResidentGuard.Ensure();
             var viewModel = new MainViewModel { Mode = mode, Minutes = settings.LastMinutes };
             var result = viewModel.ProtectAsync(normalized, passwordSource, password).GetAwaiter().GetResult();
-            WriteShellLog($"结果：Success={result.Success}, {result.Message}");
+            WriteShellLog($"结果：Success={result.Success}");
             tray.ShowBalloon(result.Message);
         }
         catch (Exception ex)
         {
-            WriteShellLog($"异常：{ex}");
+            WriteShellLog($"异常类型：{ex.GetType().Name}");
             tray.ShowBalloon($"保护失败：{ex.Message}");
         }
         finally
@@ -236,16 +280,22 @@ public partial class App : Application
 
     private void ShutdownSafely()
     {
-        // 正常退出：收回所有临时会话（崩坏时由下次启动自愈继续，数据始终可还原）
+        string? warning = null;
         try
         {
             var store = new LedgerStore(SupernovaPaths.DataDirectory);
-            new PasswordModeService(store).RelockAllAsync().GetAwaiter().GetResult();
+            var failures = new PasswordModeService(store).RelockAllAsync().GetAwaiter().GetResult()
+                .Where(m => m.StartsWith("❌")).ToList();
+            if (store.RequireHealthy().Items.Any(i => i.Mode == ProtectMode.Timer))
+                failures.Add("托盘退出后，计时锁将等待下次启动或手动解除。");
+            if (failures.Count > 0) warning = string.Join("\n", failures);
         }
-        catch (Exception)
-        {
-            // 回保护失败不阻塞退出，账本记录完整，下次启动/CLI 可重试
-        }
+        catch (Exception ex) { warning = "检查或回锁失败：" + ex.Message; }
+        if (warning != null && MessageBox.Show(warning + "\n仍要退出？选择否可保留守护并重试。",
+            "尚有未完成的任务", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+            return;
+        _heartbeat.Stop();
+        _ready?.Dispose();
 
         _trayIcon?.Dispose();
         _trayIcon = null;

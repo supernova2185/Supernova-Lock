@@ -38,6 +38,26 @@ public sealed class ProtectedItem
     /// <summary>保护前的文件属性（位组合），用于精确还原（如只读模式加上的 ReadOnly）。</summary>
     public int? OriginalAttributes { get; set; }
 
+    /// <summary>卷、文件编号及创建时间，恢复时拒绝同路径替代品。</summary>
+    public string? ObjectId { get; set; }
+
+    /// <summary>旧版清单已按原格式核对。</summary>
+    public bool LegacyManifest { get; set; }
+
+    /// <summary>未完成的变更方向和唯一编号。</summary>
+    public string? Pending { get; set; }
+
+    /// <summary>施加拒绝规则后的 DACL，用于比对外部更改。</summary>
+    public string? AppliedAcl { get; set; }
+
+    /// <summary>开始操作，保存后方可修改磁盘。</summary>
+    public void Begin(string action)
+    {
+        Pending = $"{action}:{Guid.NewGuid():N}";
+        State = LockState.Migrating;
+        Touch();
+    }
+
     public string? Note { get; set; }
 
     public string CreatedAt { get; set; } = DateTimeOffset.Now.ToString("O");

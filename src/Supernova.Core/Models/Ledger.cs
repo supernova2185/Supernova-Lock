@@ -5,6 +5,12 @@ public sealed class Ledger
 {
     public const int CurrentVersion = 1;
 
+    /// <summary>每次有效提交递增，旧版文件从零起步。</summary>
+    public long Revision { get; set; }
+
+    /// <summary>读取时的内容指纹，不写入账本。</summary>
+    internal string? Snapshot { get; set; }
+
     public int Version { get; set; } = CurrentVersion;
 
     public MasterConfig Master { get; set; } = new();

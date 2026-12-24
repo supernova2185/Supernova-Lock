@@ -78,6 +78,20 @@ public sealed class MasterPasswordServiceTests : IDisposable
     }
 
     [Fact]
+    public void 修改主密码需要旧密码_引用中禁止关闭()
+    {
+        var ledger = new Ledger();
+        var first = _service.Set(ledger, "first");
+        Assert.Throws<InvalidOperationException>(() => _service.Set(ledger, "overwrite"));
+        Assert.Throws<InvalidOperationException>(() => _service.Change(ledger, "wrong", "next"));
+        _service.Change(ledger, "first", "next");
+        Assert.True(_service.Verify(ledger, "next"));
+        Assert.False(_service.VerifyRecoveryCode(ledger, first.RecoveryCode));
+        ledger.Items.Add(new ProtectedItem { PasswordSource = PasswordSource.Master });
+        Assert.Throws<InvalidOperationException>(() => _service.Remove(ledger));
+    }
+
+    [Fact]
     public void Set_拒绝过短密码()
     {
         var ledger = new Ledger();
