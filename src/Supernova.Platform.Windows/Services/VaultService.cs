@@ -51,6 +51,7 @@ public sealed class VaultService
     {
         using var lease = _store.Enter();
         ProtectedItem? changed = null;
+        string? pending = null;
         try
         {
             _ledger = _store.RequireHealthy();
@@ -114,18 +115,36 @@ public sealed class VaultService
             item.VaultPath = VaultLayout.GetVaultPath(path, item.Id);
 
             item.ObjectId = PathGuard.Identity(path);
+            if (item.Mode == ProtectMode.HiddenLocked)
+            {
+                PathGuard.CheckLayout(item);
+                AclService.Prepare(item, path);
+            }
             item.Begin("hide");
             // 意图先行：即使下一步崩溃，账本也记录了「正在搬到这里」
             _ledger.Items.Add(item);
             _store.Save(_ledger);
 
             changed = item;
+            pending = item.Pending;
+            if (item.Mode == ProtectMode.HiddenLocked)
+            {
+                AclOperation.Check(_store, _ledger, item);
+                cancellationToken.ThrowIfCancellationRequested();
+                PathGuard.CheckLayout(item);
+                Directory.CreateDirectory(Path.GetDirectoryName(item.VaultPath!)!);
+                PathGuard.CheckLayout(item);
+                AclService.VerifyRestored(item, path);
+                AclService.VerifyDestination(item);
+            }
             PathGuard.CheckLayout(item);
             PathGuard.Verify(item, path);
 
             await _mover.MoveAsync(path, item.VaultPath!, isDirectory, progress, cancellationToken).ConfigureAwait(false);
 
             PathGuard.Verify(item, item.VaultPath!);
+            if (item.Mode == ProtectMode.HiddenLocked)
+                AclService.VerifyRestored(item, item.VaultPath!);
             WriteManifest(item);
             SnvAttributes.Hide(VaultLayout.GetContainerPath(path));
 
@@ -133,12 +152,12 @@ public sealed class VaultService
             {
                 TriggerFile.Write(triggerPath!, item.Id);
             }
-            else if (lockAlso || effectiveMode == ProtectMode.HiddenLocked)
+            else if (effectiveMode == ProtectMode.HiddenLocked)
             {
-                // 先备份 ACL 再拒绝访问；搬移已完成，即使加锁失败也不会影响数据
-                AclService.Prepare(item, item.VaultPath!);
-                _store.Save(_ledger);
+                // 库内权限须与搬运前的基线一致，不以搬运后的新权限覆盖原始证据。
+                AclOperation.Check(_store, _ledger, item);
                 AclService.Transition(item, item.VaultPath!, false);
+                AclOperation.Check(_store, _ledger, item);
             }
 
             item.Pending = null;
@@ -147,6 +166,7 @@ public sealed class VaultService
             item.Touch();
             _store.Save(_ledger);
 
+            if (item.Mode == ProtectMode.HiddenLocked) AclOperation.Check(_store, _ledger, item);
             var message = effectiveMode switch
             {
                 ProtectMode.Password => $"已设为密码保护：{Path.GetFileName(path)}（双击触发器输入密码）",
@@ -158,6 +178,9 @@ public sealed class VaultService
         catch (Exception e)
         {
             if (changed == null) return OperationResult.Fail(e.Message);
+            if (changed.Mode == ProtectMode.HiddenLocked &&
+                _store.Load().Ledger.Find(changed.Id)?.Pending != pending)
+                return OperationResult.Fail($"条目 {changed.Id} 仍可能受限，提交状态待核对：{e.Message}");
             var rolled = await RestoreAsync(changed.Id).ConfigureAwait(false);
             return OperationResult.Fail($"保护失败：{e.Message}。回滚结果：{rolled.Message}");
         }
@@ -170,10 +193,15 @@ public sealed class VaultService
         CancellationToken cancellationToken = default)
     {
         using var lease = _store.Enter();
+        ProtectedItem? aclTarget = null;
+        var stage = "核对位置和权限基线";
+        string? operation = null;
         try
         {
             _ledger = _store.RequireHealthy();
             var item = _ledger.Find(id);
+            var hasAcl = item?.Mode == ProtectMode.HiddenLocked;
+            if (hasAcl) aclTarget = item;
             if (item is null)
             {
                 return OperationResult.Fail("账本中找不到该条目");
@@ -181,7 +209,7 @@ public sealed class VaultService
 
             if (string.IsNullOrEmpty(item.VaultPath))
             {
-                return OperationResult.Fail("该条目没有保险库记录，可能已在原位");
+                throw new IOException("该条目没有保险库记录，请核对实际位置");
             }
 
             if (item.Mode is not (ProtectMode.Hidden or ProtectMode.HiddenLocked or ProtectMode.Password))
@@ -194,11 +222,20 @@ public sealed class VaultService
                 throw new IOException("原位与库内同时存在或均不可见，请人工核对");
             var location = vaultExists ? item.VaultPath : item.OriginalPath;
             PathGuard.Verify(item, location);
-            bool unfinishedHide = item.Pending?.StartsWith("hide:") == true;
-            item.Begin("restore");
+            if (hasAcl && (item.AclBackup == null || item.AppliedAcl == null))
+                throw new IOException("缺少权限基线，请保留现场");
+            stage = "保存还原意图";
+            if (hasAcl) AclOperation.BeginRestore(item, "restore");
+            else item.Begin("restore");
             _store.Save(_ledger);
-            if (item.Mode == ProtectMode.HiddenLocked && (!unfinishedHide || item.AclBackup != null))
+            if (hasAcl)
+            {
+                operation = item.Pending;
+                AclOperation.Check(_store, _ledger, item);
+                stage = "核对并撤销权限";
                 AclService.Transition(item, location, true);
+            }
+            stage = "核对并搬回原位";
             if (vaultExists)
                 await _mover.MoveAsync(item.VaultPath, item.OriginalPath, item.Kind == ItemKind.Directory,
                     progress, cancellationToken).ConfigureAwait(false);
@@ -210,17 +247,46 @@ public sealed class VaultService
                 TriggerFile.DeleteOwned(item.TriggerPath, item.Id);
             }
 
-            CleanupEmptyContainers(item);
-            item.VaultPath = null;
+            if (hasAcl)
+            {
+                stage = "核对原位权限和提交还原结果";
+                AclService.VerifyRestored(item, item.OriginalPath);
+                AclOperation.Check(_store, _ledger, item);
+                CleanupEmptyContainers(item, validateOnly: true);
+            }
+            else
+            {
+                CleanupEmptyContainers(item);
+                item.VaultPath = null;
+            }
             item.LastError = null;
             item.Touch();
             _ledger.Items.Remove(item);
             _store.Save(_ledger);
 
+            if (hasAcl)
+            {
+                AclOperation.CheckRemoved(_store, _ledger, item.Id);
+                try
+                {
+                    CleanupEmptyContainers(item);
+                    item.VaultPath = null;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    return OperationResult.Fail($"条目 {id} 已还原，元数据清理未完成：{ex.Message}");
+                }
+            }
             return OperationResult.Ok($"已还原：{item.OriginalPath}", item);
         }
         catch (Exception e)
         {
+            if (aclTarget != null)
+            {
+                var failure = AclOperation.Failure(_store, aclTarget, operation, stage, e);
+                Refresh();
+                return failure;
+            }
             return OperationResult.Fail($"还原未完成，请核对记录：{e.Message}");
         }
     }
@@ -261,7 +327,9 @@ public sealed class VaultService
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                messages.Add($"⚠️ {item.OriginalPath}：{ex.Message}");
+                var warning = item.Mode == ProtectMode.HiddenLocked
+                    ? $"仍可能受限，{AclOperation.Visibility(item)}，" : string.Empty;
+                messages.Add($"⚠️ {item.Id} {item.OriginalPath}：{warning}{ex.Message}");
             }
         }
         if (changed) _store.Save(_ledger);
@@ -306,7 +374,7 @@ public sealed class VaultService
         File.SetAttributes(path, FileAttributes.Hidden | FileAttributes.NotContentIndexed);
     }
 
-    private static void CleanupEmptyContainers(ProtectedItem item)
+    private static void CleanupEmptyContainers(ProtectedItem item, bool validateOnly = false)
     {
         PathGuard.CheckLayout(item);
         var path = VaultLayout.GetManifestPath(item.VaultPath!);
@@ -320,8 +388,9 @@ public sealed class VaultService
                 actual.CreatedAt != expected.CreatedAt || actual.ObjectId != expected.ObjectId ||
                 File.ReadAllText(path) != expected.ToJson())
                 throw new IOException("清单内容或归属不符，已保留文件和记录。");
-            File.Delete(path);
+            if (!validateOnly) File.Delete(path);
         }
+        if (validateOnly) return;
         var dir = Path.GetDirectoryName(path)!;
         if (Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir);
         var container = VaultLayout.GetContainerPath(item.OriginalPath);

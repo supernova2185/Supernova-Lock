@@ -50,8 +50,7 @@ public sealed class AclIntegrationTests
         }
         finally
         {
-            foreach (var item in store.RequireHealthy().Items) await recovery.RestoreAsync(item.Id);
-            root.Delete(true);
+            AclTestCleanup.RestoreAndRemove(root.FullName, store);
         }
     }
 

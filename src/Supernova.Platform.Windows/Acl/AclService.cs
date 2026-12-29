@@ -40,10 +40,13 @@ public static class AclService
     internal static void Prepare(ProtectedItem item, string path)
     {
         var security = GetSecurity(path, out var folder);
+        PathGuard.Verify(item, path);
+        if (folder != (item.Kind == ItemKind.Directory))
+            throw new IOException("对象类型已变化");
+        AclInheritance.VerifyParent(path, folder, security);
         item.AclBackup = Convert.ToBase64String(security.GetSecurityDescriptorBinaryForm());
-        if (item.Mode == ProtectMode.ReadOnly && !folder)
-            item.OriginalAttributes = (int)File.GetAttributes(path);
-        ComputeApplied(item, security, folder);
+        item.OriginalAttributes = (int)File.GetAttributes(path);
+        item.AppliedAcl = ComputeApplied(item, security, folder);
     }
 
     internal static void VerifyLegacy(ProtectedItem item, string path)
@@ -52,53 +55,99 @@ public static class AclService
         var folder = item.Kind == ItemKind.Directory;
         FileSystemSecurity original = folder ? new DirectorySecurity() : new FileSecurity();
         original.SetSecurityDescriptorBinaryForm(Convert.FromBase64String(item.AclBackup), AccessControlSections.Access);
-        ComputeApplied(item, original, folder);
+        item.AppliedAcl = ComputeApplied(item, original, folder);
         if (!Matches(item, path)) throw new IOException("旧权限与预期状态不一致，禁止自动迁移");
     }
 
-    private static void ComputeApplied(ProtectedItem item, FileSystemSecurity security, bool folder)
+    private static string ComputeApplied(ProtectedItem item, FileSystemSecurity security, bool folder)
     {
         var rights = item.Mode == ProtectMode.ReadOnly
             ? FileSystemRights.Write | FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles
             : FileSystemRights.ReadAndExecute;
+        using var user = WindowsIdentity.GetCurrent();
         security.AddAccessRule(new FileSystemAccessRule(
-            WindowsIdentity.GetCurrent().User ?? throw new IOException("当前用户身份不可用"),
+            user.User ?? throw new IOException("当前用户身份不可用"),
             rights, folder ? InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit : InheritanceFlags.None,
             PropagationFlags.None, AccessControlType.Deny));
-        item.AppliedAcl = Dacl(security);
+        return Dacl(security);
     }
 
-    internal static bool Matches(ProtectedItem item, string path) =>
-        item.AppliedAcl != null && Dacl(GetSecurity(path, out _)) == item.AppliedAcl;
+    private static (string Before, string Applied) Plan(ProtectedItem item, string path, bool folder)
+    {
+        if (item.AclBackup == null || item.AppliedAcl == null || folder != (item.Kind == ItemKind.Directory))
+            throw new IOException("权限基线缺失或对象类型不匹配");
+        FileSystemSecurity original = folder ? new DirectorySecurity() : new FileSecurity();
+        original.SetSecurityDescriptorBinaryForm(Convert.FromBase64String(item.AclBackup), AccessControlSections.Access);
+        if (item.Mode == ProtectMode.ReadOnly && !folder && item.OriginalAttributes == null)
+            throw new IOException("缺少只读文件的属性基线");
+        AclInheritance.VerifyParent(path, folder, original);
+        if (item.Mode == ProtectMode.HiddenLocked && path != item.OriginalPath)
+            AclInheritance.VerifyParent(item.OriginalPath, folder, original);
+        var before = Dacl(original);
+        var applied = ComputeApplied(item, original, folder);
+        if (item.AppliedAcl != applied)
+            throw new IOException("拒绝规则与原始权限、当前用户或保护模式不匹配");
+        return (before, applied);
+    }
 
-    /// <summary>只在当前 DACL 精确匹配本次预期时转换。外部变更一律保留。</summary>
+    /// <summary>目标父目录已在意图落盘后创建。搬运前先确认它不会引入不同的继承规则。</summary>
+    internal static void VerifyDestination(ProtectedItem item)
+    {
+        if (item.Mode != ProtectMode.HiddenLocked || item.VaultPath == null)
+            throw new IOException("无法确认加锁目标");
+        Plan(item, item.VaultPath, item.Kind == ItemKind.Directory);
+    }
+
+    internal static bool Matches(ProtectedItem item, string path)
+    {
+        var security = GetSecurity(path, out var folder);
+        return AclInheritance.Equal(Plan(item, path, folder).Applied, Dacl(security));
+    }
+
+    internal static void VerifyRestored(ProtectedItem item, string path)
+    {
+        PathGuard.Verify(item, path);
+        var security = GetSecurity(path, out var folder);
+        if (!AclInheritance.Equal(Plan(item, path, folder).Before, Dacl(security)))
+            throw new IOException("还原后的权限与基线不符");
+        if (item.Mode == ProtectMode.ReadOnly && !folder && item.OriginalAttributes is int attrs &&
+            ((File.GetAttributes(path) ^ (FileAttributes)attrs) & FileAttributes.ReadOnly) != 0)
+            throw new IOException("还原后的只读属性与基线不符");
+    }
+
+    /// <summary>仅在实际权限等于原始或拟施加状态时切换，外部修改一律保留。</summary>
     internal static void Transition(ProtectedItem item, string path, bool restore)
     {
         PathGuard.Verify(item, path);
-        if (item.AclBackup == null || item.AppliedAcl == null)
-            throw new IOException("缺少权限基线，禁止猜测恢复");
         var security = GetSecurity(path, out var folder);
-        FileSystemSecurity original = folder ? new DirectorySecurity() : new FileSecurity();
-        original.SetSecurityDescriptorBinaryForm(Convert.FromBase64String(item.AclBackup), AccessControlSections.Access);
-        var before = Dacl(original);
+        var (before, applied) = Plan(item, path, folder);
         var actual = Dacl(security);
-        if (actual != before && actual != item.AppliedAcl)
+        if (!AclInheritance.Equal(before, actual) && !AclInheritance.Equal(applied, actual))
             throw new IOException("权限已有外部修改，保留原状并等待核对");
-        var desired = restore ? before : item.AppliedAcl;
+        var desired = restore ? before : applied;
         if (!restore) SetReadOnly(item, path, true);
-        if (actual != desired)
+        if (!AclInheritance.Equal(desired, actual))
         {
+            PathGuard.Verify(item, path);
+            if (Dacl(GetSecurity(path, out _)) != actual)
+                throw new IOException("写入前权限已改变");
             security.SetSecurityDescriptorSddlForm(desired, AccessControlSections.Access);
             Apply(security, path, folder);
         }
-        if (Dacl(GetSecurity(path, out _)) != desired) throw new IOException("权限回读不一致");
-        if (restore) SetReadOnly(item, path, false);
         PathGuard.Verify(item, path);
+        if (!AclInheritance.Equal(desired, Dacl(GetSecurity(path, out _))))
+            throw new IOException("权限回读不一致");
+        if (restore)
+        {
+            SetReadOnly(item, path, false);
+            VerifyRestored(item, path);
+        }
+        else if (!Matches(item, path)) throw new IOException("加锁后权限核验失败");
     }
 
     private static void SetReadOnly(ProtectedItem item, string path, bool adding)
     {
-        if (item.OriginalAttributes is not int original) return;
+        if (item.Mode != ProtectMode.ReadOnly || item.Kind != ItemKind.File || item.OriginalAttributes is not int original) return;
         var attrs = File.GetAttributes(path);
         bool expected = adding || ((FileAttributes)original).HasFlag(FileAttributes.ReadOnly);
         if (attrs.HasFlag(FileAttributes.ReadOnly) != expected)

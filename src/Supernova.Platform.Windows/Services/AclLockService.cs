@@ -44,6 +44,7 @@ public sealed class AclLockService
     {
         using var lease = _store.Enter();
         ProtectedItem? changed = null;
+        string? pending = null;
         try
         {
             _ledger = _store.RequireHealthy();
@@ -76,12 +77,17 @@ public sealed class AclLockService
             item.Begin("lock");
             _ledger.Items.Add(item);
             _store.Save(_ledger);
+            AclOperation.Check(_store, _ledger, item);
             changed = item;
+            pending = item.Pending;
             SaveRecovery(item);
+            VerifyRecovery(item, required: true);
             AclService.Transition(item, full, false);
+            AclOperation.Check(_store, _ledger, item);
             item.State = LockState.Locked;
             item.Pending = null;
             _store.Save(_ledger);
+            AclOperation.Check(_store, _ledger, item);
 
             var message = mode == ProtectMode.Timer
                 ? $"已上计时锁：{Path.GetFileName(full)}（{unlockAt:MM-dd HH:mm} 自动解锁）"
@@ -92,7 +98,11 @@ public sealed class AclLockService
         {
             if (changed != null)
             {
-                var rollback = UnlockInternal(changed, "已撤销未完成的加锁");
+                _ledger = _store.Load().Ledger;
+                var current = _ledger.Find(changed.Id);
+                if (current == null || current.Pending != pending)
+                    return Task.FromResult(OperationResult.Fail($"条目 {changed.Id} 仍可能受限，提交状态待核对：{e.Message}"));
+                var rollback = UnlockInternal(current, "已撤销未完成的加锁");
                 return Task.FromResult(OperationResult.Fail($"加锁失败：{e.Message}。{rollback.Message}"));
             }
             var friendly = e is UnauthorizedAccessException or IOException
@@ -182,24 +192,42 @@ public sealed class AclLockService
 
     private OperationResult UnlockInternal(ProtectedItem item, string successMessage)
     {
+        string? operation = null;
+        var stage = "核对原位和对象身份";
         try
         {
             if (item.Mode is not (ProtectMode.Timer or ProtectMode.ReadOnly))
                 throw new IOException("该项不是原位锁");
             PathGuard.CheckTarget(item.OriginalPath, _ledger, _store.DataDirectory, item.Id);
             PathGuard.Verify(item, item.OriginalPath);
-            item.Begin("unlock");
+            stage = "保存解锁意图";
+            AclOperation.BeginRestore(item, "unlock");
             _store.Save(_ledger);
+            operation = item.Pending;
+            AclOperation.Check(_store, _ledger, item);
+            stage = "核对恢复副本和撤销权限";
+            VerifyRecovery(item);
             AclService.Transition(item, item.OriginalPath, true);
-            RemoveRecovery(item);
+            stage = "提交解锁结果";
+            AclOperation.Check(_store, _ledger, item);
             _ledger.Items.Remove(item);
             _store.Save(_ledger);
+            AclOperation.CheckRemoved(_store, _ledger, item.Id);
+            try
+            {
+                if (VerifyRecovery(item)) File.Delete(RecoveryPath(item));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+            {
+                return OperationResult.Fail($"条目 {item.Id} 已解除，恢复副本清理未完成：{ex.Message}");
+            }
             return OperationResult.Ok(successMessage, item);
         }
         catch (Exception e)
         {
+            var failure = AclOperation.Failure(_store, item, operation, stage, e);
             _ledger = _store.Load().Ledger;
-            return OperationResult.Fail($"解锁失败，已保留恢复信息：{e.Message}", item);
+            return failure;
         }
     }
 
@@ -216,16 +244,22 @@ public sealed class AclLockService
         file.Flush(true);
     }
 
-    private void RemoveRecovery(ProtectedItem item)
+    private bool VerifyRecovery(ProtectedItem item, bool required = false)
     {
         var path = RecoveryPath(item);
         PathGuard.CheckChain(path);
-        if (!File.Exists(path)) return;
-        var record = System.Text.Json.JsonSerializer.Deserialize<ProtectedItem>(File.ReadAllText(path));
+        if (!required && !File.Exists(path)) return false;
+        var bytes = File.ReadAllBytes(path);
+        var record = System.Text.Json.JsonSerializer.Deserialize<ProtectedItem>(bytes);
         if (record?.Id != item.Id || record.ObjectId != item.ObjectId ||
+            !bytes.AsSpan().SequenceEqual(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(record)) ||
+            record.State != LockState.Migrating || record.Pending?.StartsWith("lock:") != true ||
+            record.CreatedAt != item.CreatedAt ||
             record.OriginalPath != item.OriginalPath || record.AclBackup != item.AclBackup ||
-            record.AppliedAcl != item.AppliedAcl) throw new IOException("权限恢复副本不匹配，已保留");
-        File.Delete(path);
+            record.AppliedAcl != item.AppliedAcl || record.Mode != item.Mode || record.Kind != item.Kind ||
+            record.OriginalAttributes != item.OriginalAttributes || (required && record.Pending != item.Pending))
+            throw new IOException("权限恢复副本不匹配，已保留");
+        return true;
     }
 
     private string? Validate(string path, ProtectMode mode, DateTimeOffset? unlockAt)

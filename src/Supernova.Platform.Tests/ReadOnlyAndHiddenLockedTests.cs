@@ -28,39 +28,8 @@ public sealed class ReadOnlyAndHiddenLockedTests : IDisposable
 
     public void Dispose()
     {
-        try
-        {
-            foreach (var item in _aclService.Items.ToList())
-            {
-                _aclService.UnlockAsync(item.Id).GetAwaiter().GetResult();
-            }
-
-            foreach (var item in _vaultService.Items.ToList())
-            {
-                _vaultService.RestoreAsync(item.Id).GetAwaiter().GetResult();
-            }
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            // 清理失败不影响断言结果
-        }
-
-        foreach (var directory in Directory.EnumerateDirectories(_root, "*", SearchOption.AllDirectories))
-        {
-            try
-            {
-                File.SetAttributes(directory, FileAttributes.Directory | FileAttributes.NotContentIndexed);
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            {
-                // 属性恢复失败忽略
-            }
-        }
-
-        if (Directory.Exists(_root))
-        {
-            Directory.Delete(_root, recursive: true);
-        }
+        // 未恢复的样本和证据保留在专用目录，避免递归删除掩盖第一处错误。
+        AclTestCleanup.RestoreAndRemove(_root, _store);
     }
 
     [Fact]
@@ -100,7 +69,8 @@ public sealed class ReadOnlyAndHiddenLockedTests : IDisposable
         var existing = Path.Combine(directory, "已有.txt");
         await File.WriteAllTextAsync(existing, "已有内容");
 
-        await _aclService.LockAsync(directory, ProtectMode.ReadOnly);
+        var locked = await _aclService.LockAsync(directory, ProtectMode.ReadOnly);
+        Assert.True(locked.Success, locked.Message);
 
         Assert.Throws<UnauthorizedAccessException>(() => File.WriteAllText(Path.Combine(directory, "新建.txt"), "x"));
         Assert.Throws<UnauthorizedAccessException>(() => File.Delete(existing));
@@ -114,6 +84,7 @@ public sealed class ReadOnlyAndHiddenLockedTests : IDisposable
         var file = Path.Combine(_root, "解除只读.txt");
         await File.WriteAllTextAsync(file, "内容");
         var lockResult = await _aclService.LockAsync(file, ProtectMode.ReadOnly);
+        Assert.True(lockResult.Success, lockResult.Message);
 
         var result = await _aclService.UnlockAsync(lockResult.Item!.Id);
 
@@ -148,6 +119,7 @@ public sealed class ReadOnlyAndHiddenLockedTests : IDisposable
         Directory.CreateDirectory(target);
         await File.WriteAllTextAsync(Path.Combine(target, "文件.txt"), "完好");
         var hide = await _vaultService.HideAsync(target, lockAlso: true);
+        Assert.True(hide.Success, hide.Message);
 
         var result = await _vaultService.RestoreAsync(hide.Item!.Id);
 
@@ -168,9 +140,9 @@ public sealed class ReadOnlyAndHiddenLockedTests : IDisposable
 
         var result = await _vaultService.HideAsync(target);
 
+        Assert.True(result.Success, result.Message);
         var item = Assert.Single(_vaultService.Items);
         Assert.Equal(ProtectMode.Hidden, item.Mode);
-        Assert.True(result.Success, result.Message);
         Assert.False(AclService.IsDenied(item.VaultPath!), "纯隐藏模式不应加拒绝访问 ACE");
     }
 }

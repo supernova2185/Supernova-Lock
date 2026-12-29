@@ -25,23 +25,8 @@ public sealed class TimerLockTests : IDisposable
 
     public void Dispose()
     {
-        // 测试清理：先解掉所有计时锁，再删目录
-        try
-        {
-            foreach (var item in _service.Items.ToList())
-            {
-                _service.UnlockAsync(item.Id).GetAwaiter().GetResult();
-            }
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            // 清理失败不影响断言结果
-        }
-
-        if (Directory.Exists(_root))
-        {
-            Directory.Delete(_root, recursive: true);
-        }
+        // 未恢复的样本和证据保留在专用目录，避免递归删除掩盖第一处错误。
+        AclTestCleanup.RestoreAndRemove(_root, _store);
     }
 
     [Fact]
@@ -81,6 +66,7 @@ public sealed class TimerLockTests : IDisposable
         var file = Path.Combine(_root, "手动解锁.txt");
         await File.WriteAllTextAsync(file, "解开了");
         var lockResult = await _service.LockAsync(file, ProtectMode.Timer, DateTimeOffset.Now.AddMinutes(10));
+        Assert.True(lockResult.Success, lockResult.Message);
 
         var result = await _service.UnlockAsync(lockResult.Item!.Id);
 
@@ -96,8 +82,10 @@ public sealed class TimerLockTests : IDisposable
         var file = Path.Combine(_root, "落盘验证.txt");
         await File.WriteAllTextAsync(file, "内容");
         var lockResult = await _service.LockAsync(file, ProtectMode.Timer, DateTimeOffset.Now.AddMinutes(10));
+        Assert.True(lockResult.Success, lockResult.Message);
 
-        await _service.UnlockAsync(lockResult.Item!.Id);
+        var unlocked = await _service.UnlockAsync(lockResult.Item!.Id);
+        Assert.True(unlocked.Success, unlocked.Message);
 
         // 换一个新 Store 实例读盘，模拟「下次启动 / CLI 再次执行」
         var reloaded = new LedgerStore(_root).Load().Ledger;
@@ -109,7 +97,8 @@ public sealed class TimerLockTests : IDisposable
     {
         var file = Path.Combine(_root, "未到点.txt");
         await File.WriteAllTextAsync(file, "还在锁");
-        await _service.LockAsync(file, ProtectMode.Timer, DateTimeOffset.Now.AddMinutes(10));
+        var locked = await _service.LockAsync(file, ProtectMode.Timer, DateTimeOffset.Now.AddMinutes(10));
+        Assert.True(locked.Success, locked.Message);
 
         var messages = await _service.UnlockExpiredAsync();
 
@@ -123,7 +112,8 @@ public sealed class TimerLockTests : IDisposable
     {
         var file = Path.Combine(_root, "已到点.txt");
         await File.WriteAllTextAsync(file, "时间到");
-        await _service.LockAsync(file, ProtectMode.Timer, DateTimeOffset.Now.AddMinutes(1));
+        var locked = await _service.LockAsync(file, ProtectMode.Timer, DateTimeOffset.Now.AddMinutes(1));
+        Assert.True(locked.Success, locked.Message);
 
         // 模拟时间流逝：直接以「未来时间」作为 now 做扫描
         var messages = await _service.UnlockExpiredAsync(DateTimeOffset.Now.AddMinutes(2));
@@ -140,6 +130,7 @@ public sealed class TimerLockTests : IDisposable
         var file = Path.Combine(_root, "损坏时间.txt");
         await File.WriteAllTextAsync(file, "宁可解锁");
         var lockResult = await _service.LockAsync(file, ProtectMode.Timer, DateTimeOffset.Now.AddMinutes(10));
+        Assert.True(lockResult.Success, lockResult.Message);
 
         lockResult.Item!.UnlockAt = "这不是时间";
         Assert.Throws<IOException>(() => _store.Save(_service.Ledger));
@@ -155,6 +146,7 @@ public sealed class TimerLockTests : IDisposable
         var file = Path.Combine(_root, "延期.txt");
         await File.WriteAllTextAsync(file, "延期测试");
         var lockResult = await _service.LockAsync(file, ProtectMode.Timer, DateTimeOffset.Now.AddMinutes(10));
+        Assert.True(lockResult.Success, lockResult.Message);
         var id = lockResult.Item!.Id;
 
         var newTime = DateTimeOffset.Now.AddMinutes(60);
@@ -165,7 +157,7 @@ public sealed class TimerLockTests : IDisposable
         Assert.True(AclService.IsDenied(file));
 
         // 清理，避免残留锁定
-        await _service.UnlockAsync(id);
+        Assert.True((await _service.UnlockAsync(id)).Success);
     }
 
     [Fact]
@@ -173,7 +165,8 @@ public sealed class TimerLockTests : IDisposable
     {
         var file = Path.Combine(_root, "重复.txt");
         await File.WriteAllTextAsync(file, "内容");
-        await _service.LockAsync(file, ProtectMode.Timer, DateTimeOffset.Now.AddMinutes(5));
+        var locked = await _service.LockAsync(file, ProtectMode.Timer, DateTimeOffset.Now.AddMinutes(5));
+        Assert.True(locked.Success, locked.Message);
 
         var second = await _service.LockAsync(file, ProtectMode.Timer, DateTimeOffset.Now.AddMinutes(10));
 
