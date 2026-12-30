@@ -26,17 +26,21 @@ public sealed class LedgerStoreTests : IDisposable
         }
     }
 
+    private static Supernova.Core.Models.ProtectedItem Hidden(string path, string? note = null)
+    {
+        var item = new Supernova.Core.Models.ProtectedItem
+        {
+            OriginalPath = path, ObjectId = "00000001-0000000000000001-0000000000000001", Note = note
+        };
+        item.VaultPath = Path.Combine(Path.GetDirectoryName(path)!, ".snvault", item.Id, Path.GetFileName(path));
+        return item;
+    }
+
     [Fact]
     public void Save_ThenLoad_往返一致()
     {
         var ledger = new Supernova.Core.Models.Ledger();
-        ledger.Items.Add(new Supernova.Core.Models.ProtectedItem
-        {
-            OriginalPath = @"D:\工作\合同",
-            Kind = Supernova.Core.Models.ItemKind.Directory,
-            Mode = Supernova.Core.Models.ProtectMode.Hidden,
-        });
-
+        ledger.Items.Add(Hidden(@"D:\工作\合同"));
         _store.Save(ledger);
         var loaded = _store.Load().Ledger;
 
@@ -51,7 +55,7 @@ public sealed class LedgerStoreTests : IDisposable
         for (var i = 0; i < 3; i++)
         {
             var ledger = _store.Load().Ledger;
-            ledger.Items.Add(new Supernova.Core.Models.ProtectedItem { OriginalPath = Path.Combine(_directory, i.ToString()), Note = $"第 {i} 版" });
+            ledger.Items.Add(Hidden(Path.Combine(_directory, i.ToString()), $"第 {i} 版"));
             _store.Save(ledger);
         }
 
@@ -63,7 +67,7 @@ public sealed class LedgerStoreTests : IDisposable
     public void Load_主账本损坏时回退到备份()
     {
         var ledger = new Supernova.Core.Models.Ledger();
-        ledger.Items.Add(new Supernova.Core.Models.ProtectedItem { OriginalPath = @"C:\数据\备份中的记录" });
+        ledger.Items.Add(Hidden(@"C:\数据\备份中的记录"));
         _store.Save(ledger);
 
         // 写入第二次产生备份，再破坏主账本

@@ -87,10 +87,7 @@ public sealed class VaultService
                 }
 
                 triggerPath = VaultLayout.GetTriggerPath(path);
-                if (File.Exists(triggerPath) && TriggerFile.TryReadId(triggerPath) is null)
-                {
-                    return OperationResult.Fail($"原位已存在同名非本软件文件，拒绝覆盖：{triggerPath}");
-                }
+                TriggerFile.Check(triggerPath, null);
             }
 
             if ((lockAlso || effectiveMode == ProtectMode.HiddenLocked) && !AclService.IsSupported(path))
@@ -139,6 +136,7 @@ public sealed class VaultService
             }
             PathGuard.CheckLayout(item);
             PathGuard.Verify(item, path);
+            if (effectiveMode == ProtectMode.Password) TriggerFile.Check(triggerPath!, null);
 
             await _mover.MoveAsync(path, item.VaultPath!, isDirectory, progress, cancellationToken).ConfigureAwait(false);
 
@@ -178,9 +176,11 @@ public sealed class VaultService
         catch (Exception e)
         {
             if (changed == null) return OperationResult.Fail(e.Message);
-            if (changed.Mode == ProtectMode.HiddenLocked &&
+            if (changed.Mode is ProtectMode.HiddenLocked or ProtectMode.Password &&
                 _store.Load().Ledger.Find(changed.Id)?.Pending != pending)
                 return OperationResult.Fail($"条目 {changed.Id} 仍可能受限，提交状态待核对：{e.Message}");
+            if (changed.Mode == ProtectMode.Password && Exists(changed.VaultPath))
+                return PasswordModeService.Incomplete(_store, changed, pending, e);
             var rolled = await RestoreAsync(changed.Id).ConfigureAwait(false);
             return OperationResult.Fail($"保护失败：{e.Message}。回滚结果：{rolled.Message}");
         }
@@ -194,6 +194,8 @@ public sealed class VaultService
     {
         using var lease = _store.Enter();
         ProtectedItem? aclTarget = null;
+        ProtectedItem? passwordTarget = null;
+        string? passwordOperation = null;
         var stage = "核对位置和权限基线";
         string? operation = null;
         try
@@ -202,6 +204,7 @@ public sealed class VaultService
             var item = _ledger.Find(id);
             var hasAcl = item?.Mode == ProtectMode.HiddenLocked;
             if (hasAcl) aclTarget = item;
+            if (item?.Mode == ProtectMode.Password) passwordTarget = item;
             if (item is null)
             {
                 return OperationResult.Fail("账本中找不到该条目");
@@ -225,9 +228,15 @@ public sealed class VaultService
             if (hasAcl && (item.AclBackup == null || item.AppliedAcl == null))
                 throw new IOException("缺少权限基线，请保留现场");
             stage = "保存还原意图";
-            if (hasAcl) AclOperation.BeginRestore(item, "restore");
+            if (passwordTarget != null) TriggerFile.Check(item.TriggerPath!, item.Id);
+            if (hasAcl || passwordTarget != null) AclOperation.BeginRestore(item, "restore");
             else item.Begin("restore");
             _store.Save(_ledger);
+            if (passwordTarget != null)
+            {
+                passwordOperation = item.Pending;
+                TriggerFile.Check(item.TriggerPath!, item.Id);
+            }
             if (hasAcl)
             {
                 operation = item.Pending;
@@ -247,10 +256,10 @@ public sealed class VaultService
                 TriggerFile.DeleteOwned(item.TriggerPath, item.Id);
             }
 
-            if (hasAcl)
+            if (hasAcl || passwordTarget != null)
             {
                 stage = "核对原位权限和提交还原结果";
-                AclService.VerifyRestored(item, item.OriginalPath);
+                if (hasAcl) AclService.VerifyRestored(item, item.OriginalPath);
                 AclOperation.Check(_store, _ledger, item);
                 CleanupEmptyContainers(item, validateOnly: true);
             }
@@ -264,7 +273,7 @@ public sealed class VaultService
             _ledger.Items.Remove(item);
             _store.Save(_ledger);
 
-            if (hasAcl)
+            if (hasAcl || passwordTarget != null)
             {
                 AclOperation.CheckRemoved(_store, _ledger, item.Id);
                 try
@@ -281,6 +290,8 @@ public sealed class VaultService
         }
         catch (Exception e)
         {
+            if (passwordTarget != null && passwordOperation != null)
+                return PasswordModeService.Incomplete(_store, passwordTarget, passwordOperation, e);
             if (aclTarget != null)
             {
                 var failure = AclOperation.Failure(_store, aclTarget, operation, stage, e);

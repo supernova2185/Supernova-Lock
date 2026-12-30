@@ -58,6 +58,9 @@ public sealed class ProtectedItem
         Touch();
     }
 
+    /// <summary>既有清单重建记录的说明，仅供恢复内容。</summary>
+    public const string RecoveryNote = "清单重建，仅供恢复内容，未恢复口令";
+
     public string? Note { get; set; }
 
     public string CreatedAt { get; set; } = DateTimeOffset.Now.ToString("O");

@@ -9,17 +9,17 @@ namespace Supernova.Platform.Windows.Shell;
 /// </summary>
 public static class ContextMenuRegistration
 {
-    private const string MarkerName = "SupernovaRegistered";
+    internal const string MarkerName = "SupernovaRegistered";
 
-    private const string MarkerValue = "1";
+    internal const string MarkerValue = "1";
 
-    private static readonly string[] _roots =
+    internal static readonly string[] _roots =
     [
         @"Software\Classes\*\shell\Supernova",
         @"Software\Classes\Directory\shell\Supernova",
     ];
 
-    private static readonly (string Token, ProtectMode Mode, string Text)[] _modes =
+    internal static readonly (string Token, ProtectMode Mode, string Text)[] _modes =
     [
         ("hidden", ProtectMode.Hidden, "隐藏（搬入保险库）"),
         ("hiddenlocked", ProtectMode.HiddenLocked, "隐藏+锁定（打不开）"),
@@ -164,7 +164,7 @@ public static class ContextMenuRegistration
         return key?.GetValue(MarkerName) as string == MarkerValue;
     }
 
-    private static string CommandFor(string exe, string token)
+    internal static string CommandFor(string exe, string token)
         => $"\"{exe}\" shell-protect {token} \"%1\"";
 
     private static string ResolveExecutable(string? uiExecutable)

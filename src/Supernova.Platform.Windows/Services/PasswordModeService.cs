@@ -146,9 +146,11 @@ public sealed class PasswordModeService
             return null;
         }
 
-        Refresh();
-        var item = _ledger.Find(id);
-        return item?.Mode == ProtectMode.Password &&
+        var loaded = _store.Load();
+        if (loaded.Problem != null) return null;
+        var item = loaded.Ledger.Find(id);
+        return item?.Mode == ProtectMode.Password && item.Id == id && item.State == LockState.Locked &&
+            item.PasswordSource != PasswordSource.None &&
             string.Equals(item.TriggerPath, Path.GetFullPath(triggerPath), StringComparison.OrdinalIgnoreCase)
             ? item.Id : null;
     }
@@ -190,31 +192,34 @@ public sealed class PasswordModeService
             return OperationResult.Fail("保险库中未找到数据，已标记为异常");
         }
 
+        var duration = sessionDuration ?? DefaultSessionDuration;
+        string? operation = null;
         try
         {
             CheckItem(item);
             PathGuard.Verify(item, item.VaultPath);
             if (Exists(item.OriginalPath)) throw new IOException("原位存在同名内容");
+            TriggerFile.Check(item.TriggerPath!, item.Id);
             item.Begin("open");
             _store.Save(_ledger);
-            if (!string.IsNullOrWhiteSpace(item.TriggerPath)) TriggerFile.DeleteOwned(item.TriggerPath, item.Id);
+            operation = item.Pending;
+            TriggerFile.DeleteOwned(item.TriggerPath!, item.Id);
             await new FileMover()
                 .MoveAsync(item.VaultPath, item.OriginalPath, item.Kind == ItemKind.Directory)
                 .ConfigureAwait(false);
+            PathGuard.Verify(item, item.OriginalPath);
+            TriggerFile.Check(item.TriggerPath!, null);
+            item.Pending = null;
+            item.State = LockState.Unlocked;
+            item.SessionExpiresAt = DateTimeOffset.Now.Add(duration).ToString("O");
+            item.LastError = null;
+            item.Touch();
+            _store.Save(_ledger);
         }
         catch (Exception e)
         {
-            return OperationResult.Fail($"打开未完成，请核对：{e.Message}");
+            return Incomplete(_store, item, operation, e);
         }
-
-        PathGuard.Verify(item, item.OriginalPath);
-        item.Pending = null;
-        var duration = sessionDuration ?? DefaultSessionDuration;
-        item.State = LockState.Unlocked;
-        item.SessionExpiresAt = DateTimeOffset.Now.Add(duration).ToString("O");
-        item.LastError = null;
-        item.Touch();
-        _store.Save(_ledger);
 
         if (launchExplorer)
         {
@@ -225,7 +230,9 @@ public sealed class PasswordModeService
     }
 
     /// <summary>把临时解锁的会话重新收回保险库并重建触发器。</summary>
-    public async Task<OperationResult> RelockAsync(string id)
+    public Task<OperationResult> RelockAsync(string id) => RelockAsync(id, null);
+
+    internal async Task<OperationResult> RelockAsync(string id, IProgress<MoveProgress>? progress)
     {
         using var lease = _store.Enter();
         _ledger = _store.RequireHealthy();
@@ -234,6 +241,7 @@ public sealed class PasswordModeService
             return OperationResult.Fail("找不到密码条目");
         if (item.PasswordSource == PasswordSource.None || item.Pending?.StartsWith("restore:") == true)
             return OperationResult.Fail("请先核对永久恢复状态，已停止回锁");
+        var operation = item.Pending;
         try
         {
             CheckItem(item);
@@ -241,13 +249,21 @@ public sealed class PasswordModeService
             if (original == Exists(item.VaultPath))
                 throw new IOException("两处均不可见或同时存在，请人工核对");
             PathGuard.Verify(item, original ? item.OriginalPath : item.VaultPath!);
-            item.Begin("relock");
+            TriggerFile.Check(item.TriggerPath!, item.Id);
+            if (item.Pending?.StartsWith("relock:") != true)
+                item.Begin("relock");
             _store.Save(_ledger);
+            operation = item.Pending;
+            TriggerFile.Check(item.TriggerPath!, item.Id);
+            PathGuard.Verify(item, original ? item.OriginalPath : item.VaultPath!);
             if (original)
-                await new FileMover().MoveAsync(item.OriginalPath, item.VaultPath!, item.Kind == ItemKind.Directory)
+                await new FileMover().MoveAsync(item.OriginalPath, item.VaultPath!, item.Kind == ItemKind.Directory, progress)
                     .ConfigureAwait(false);
             PathGuard.Verify(item, item.VaultPath!);
-            if (!TryRestoreTrigger(item)) throw new IOException(item.LastError);
+            TriggerFile.Write(item.TriggerPath!, item.Id);
+            if (!TriggerFile.Check(item.TriggerPath!, item.Id)) throw new IOException("触发器补写后不可见");
+            PathGuard.Verify(item, item.VaultPath!);
+            if (Exists(item.OriginalPath)) throw new IOException("原位与库内冲突");
             item.State = LockState.Locked;
             item.Pending = null;
             item.SessionExpiresAt = null;
@@ -258,11 +274,42 @@ public sealed class PasswordModeService
         }
         catch (Exception ex)
         {
-            item.LastError = ex.Message;
-            item.State = LockState.Failed;
-            _store.Save(_ledger);
-            return OperationResult.Fail($"回锁未完成：{item.OriginalPath}。{ex.Message}");
+            var failure = Incomplete(_store, item, operation, ex);
+            Refresh();
+            return failure;
         }
+    }
+
+    // 始终从磁盘取仍属本操作的意图，不能用已在内存清空 Pending 的对象覆盖失败现场。
+    internal static OperationResult Incomplete(LedgerStore store, ProtectedItem target,
+        string? operation, Exception error)
+    {
+        var reason = $"密码项 {target.Id} 未完成，请核对数据和触发器。{error.Message}";
+        try
+        {
+            var ledger = store.RequireHealthy();
+            var item = ledger.Find(target.Id);
+            if (item == null || item.ObjectId != target.ObjectId || item.Pending != operation)
+                return OperationResult.Fail(reason + " 记录已变化，请重新核对。");
+            try
+            {
+                PathGuard.CheckLayout(item);
+                reason += (Exists(item.OriginalPath) ? " 原位可见" : " 原位不可见") +
+                    (Exists(item.VaultPath) ? "，库内可见。" : "，库内不可见。");
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                reason += " 位置无法确认，请保留两端。";
+            }
+            if (item.Pending == null) item.State = LockState.Failed;
+            item.LastError = reason;
+            store.Save(ledger);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            reason += $" 未能保存异常说明，保留已有记录。{e.Message}";
+        }
+        return OperationResult.Fail(reason);
     }
 
     private void CheckItem(ProtectedItem item)
@@ -271,47 +318,42 @@ public sealed class PasswordModeService
         PathGuard.CheckLayout(item);
     }
 
-    /// <summary>到期扫描：所有已到点的临时会话自动回保护。</summary>
-    public async Task<IReadOnlyList<string>> RelockExpiredAsync(DateTimeOffset? now = null)
+    /// <summary>到期扫描，同时列出不能自动处理的异常记录。</summary>
+    public Task<IReadOnlyList<string>> RelockExpiredAsync(DateTimeOffset? now = null) =>
+        ScanAsync(now ?? DateTimeOffset.Now, false);
+
+    /// <summary>退出时收回可验证的会话，并列出全部未完成项。</summary>
+    public Task<IReadOnlyList<string>> RelockAllAsync() => ScanAsync(DateTimeOffset.Now, true);
+
+    private static bool NeedsReview(ProtectedItem item) =>
+        item.PasswordSource == PasswordSource.None ||
+        item.Pending?.StartsWith("restore:") == true ||
+        item.Pending?.StartsWith("hide:") == true ||
+        item.State == LockState.Failed && item.Pending == null;
+
+    private static string Warning(ProtectedItem item) =>
+        $"❌ {item.Id} {item.OriginalPath} 仍需核对，未自动搬运。{item.LastError ?? item.Note}";
+
+    private async Task<IReadOnlyList<string>> ScanAsync(DateTimeOffset current, bool all)
     {
-        var current = now ?? DateTimeOffset.Now;
         var messages = new List<string>();
         using var lease = _store.Enter();
         _ledger = _store.RequireHealthy();
-        foreach (var item in _ledger.Items
-                     .Where(i => i.Mode == ProtectMode.Password && (i.State == LockState.Unlocked ||
-                         i.Pending?.StartsWith("relock:") == true || i.Pending?.StartsWith("open:") == true))
-                     .ToList())
+        foreach (var item in _ledger.Items.Where(i => i.Mode == ProtectMode.Password).ToList())
         {
-            // 会话时间缺失或损坏：立即回保护，宁可多锁一次也不让用户忘记恢复保护
-            var expires = DateTimeOffset.TryParse(item.SessionExpiresAt, out var parsed) ? parsed : current;
-            if (item.Pending == null && expires > current)
+            if (NeedsReview(item))
             {
+                messages.Add(Warning(item));
                 continue;
             }
+            if (item.State == LockState.Locked) continue;
+            if (!all && item.State == LockState.Unlocked &&
+                DateTimeOffset.TryParse(item.SessionExpiresAt, out var expires) && expires > current)
+                continue;
 
             var result = await RelockAsync(item.Id).ConfigureAwait(false);
             messages.Add((result.Success ? "✅ " : "❌ ") + result.Message);
         }
-
-        return messages;
-    }
-
-    /// <summary>软件正常退出时把所有活动会话收回保护（对应「退出后自动恢复保护」验收项）。</summary>
-    public async Task<IReadOnlyList<string>> RelockAllAsync()
-    {
-        var messages = new List<string>();
-        using var lease = _store.Enter();
-        _ledger = _store.RequireHealthy();
-        foreach (var item in _ledger.Items
-                     .Where(i => i.Mode == ProtectMode.Password && (i.State == LockState.Unlocked ||
-                         i.Pending?.StartsWith("relock:") == true || i.Pending?.StartsWith("open:") == true))
-                     .ToList())
-        {
-            var result = await RelockAsync(item.Id).ConfigureAwait(false);
-            messages.Add((result.Success ? "✅ " : "❌ ") + result.Message);
-        }
-
         return messages;
     }
 
@@ -325,8 +367,11 @@ public sealed class PasswordModeService
         {
             try
             {
-                if (item.PasswordSource == PasswordSource.None)
-                    throw new IOException("此项仅供恢复原始内容，未恢复凭据");
+                if (NeedsReview(item))
+                {
+                    messages.Add(Warning(item));
+                    continue;
+                }
                 CheckItem(item);
                 bool original = Exists(item.OriginalPath);
                 if (original == Exists(item.VaultPath) || item.Pending?.StartsWith("restore:") == true)
@@ -342,28 +387,10 @@ public sealed class PasswordModeService
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                messages.Add($"⚠️ {item.OriginalPath}：{ex.Message}");
+                messages.Add($"⚠️ {item.Id} {item.OriginalPath}：{ex.Message}");
             }
         }
         return messages;
-    }
-
-    private bool TryRestoreTrigger(ProtectedItem item)
-    {
-        try
-        {
-            var trigger = string.IsNullOrWhiteSpace(item.TriggerPath)
-                ? VaultLayout.GetTriggerPath(item.OriginalPath)
-                : item.TriggerPath;
-            TriggerFile.Write(trigger, item.Id);
-            item.TriggerPath = trigger;
-            return TriggerFile.TryReadId(trigger) == item.Id;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            item.LastError = $"触发器写入失败：{e.Message}";
-            return false;
-        }
     }
 
     private static void Launch(string path)

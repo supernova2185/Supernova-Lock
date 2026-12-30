@@ -15,72 +15,74 @@ public static class TriggerFile
         public string Id { get; set; } = string.Empty;
     }
 
-    /// <summary>写入触发器；已有文件时不覆盖，避免误伤用户同名文件。</summary>
-    public static void Write(string triggerPath, string id)
+    private static byte[] Content(string id) =>
+        JsonSerializer.SerializeToUtf8Bytes(new TriggerContent { Id = id });
+
+    private static void CheckPath(string path)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(triggerPath);
-        ArgumentException.ThrowIfNullOrWhiteSpace(id);
-
-        Files.PathGuard.CheckChain(triggerPath);
-        if (File.Exists(triggerPath))
-        {
-            var existing = TryReadId(triggerPath);
-            if (!string.Equals(existing, id, StringComparison.OrdinalIgnoreCase))
-            {
-                throw new IOException($"触发器路径已存在非本软件文件，拒绝覆盖：{triggerPath}");
-            }
-            return;
-        }
-
-        var json = JsonSerializer.Serialize(new TriggerContent { Id = id });
-        using (var file = new FileStream(triggerPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-        {
-            file.Write(System.Text.Encoding.UTF8.GetBytes(json));
-            file.Flush(true);
-        }
-
-        try
-        {
-            var attributes = File.GetAttributes(triggerPath);
-            File.SetAttributes(triggerPath, attributes | FileAttributes.NotContentIndexed);
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            // 属性设置失败不影响触发器功能
-        }
+        if (!Path.IsPathFullyQualified(path) || !path.EndsWith(".snvault", StringComparison.OrdinalIgnoreCase))
+            throw new IOException("触发器路径不正确");
+        Files.PathGuard.CheckChain(path);
     }
 
-    /// <summary>读取触发器中的条目 id；格式不符返回 null。</summary>
-    public static string? TryReadId(string triggerPath)
+    // 只有明确不存在才视为可创建。占用、拒绝访问、目录和内容不符均须停止。
+    private static string? Read(string path)
     {
+        CheckPath(path);
         try
         {
-            if (!File.Exists(triggerPath))
-            {
-                return null;
-            }
-
-            var content = JsonSerializer.Deserialize<TriggerContent>(File.ReadAllText(triggerPath));
-            return content?.Version == 1 && !string.IsNullOrWhiteSpace(content.Id) ? content.Id : null;
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (file.Length != Content(Guid.Empty.ToString()).Length)
+                throw new IOException("触发器长度或内容不符");
+            var bytes = new byte[(int)file.Length];
+            file.ReadExactly(bytes);
+            var value = JsonSerializer.Deserialize<TriggerContent>(bytes);
+            if (value?.Version != 1 || !Guid.TryParseExact(value.Id, "D", out _) ||
+                !bytes.AsSpan().SequenceEqual(Content(value.Id)))
+                throw new IOException("触发器版本、标识或内容不符");
+            return value.Id;
         }
-        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException)
+        catch (FileNotFoundException) { return null; }
+        catch (JsonException e) { throw new IOException("触发器内容损坏", e); }
+        catch (UnauthorizedAccessException e) { throw new IOException("触发器不可访问或同名位置为目录", e); }
+    }
+
+    /// <summary>确认目标为空或完整匹配当前记录。新建条目时不接管已有触发器。</summary>
+    internal static bool Check(string path, string? id)
+    {
+        var current = Read(path);
+        if (current == null) return false;
+        if (current != id) throw new IOException("触发器归属不符，已保留原文件");
+        return true;
+    }
+
+    /// <summary>仅在缺失时新建，写入后校验完整内容。</summary>
+    public static void Write(string triggerPath, string id)
+    {
+        if (!Guid.TryParseExact(id, "D", out _)) throw new IOException("触发器 ID 无效");
+        if (Check(triggerPath, id)) return;
+        using (var file = new FileStream(triggerPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+            file.Write(Content(id));
+            file.Flush(true);
+        }
+        if (!Check(triggerPath, id)) throw new IOException("触发器写入后丢失");
+        File.SetAttributes(triggerPath, File.GetAttributes(triggerPath) | FileAttributes.NotContentIndexed);
+    }
+
+    /// <summary>只识别内容完整的触发器。调用方还须核对账本路径。</summary>
+    public static string? TryReadId(string triggerPath)
+    {
+        try { return Read(triggerPath); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
         {
             return null;
         }
     }
 
-    /// <summary>只删除确认属于本条目的触发器，绝不误删用户同名文件。</summary>
+    /// <summary>只删除完整匹配的触发器。</summary>
     public static void DeleteOwned(string triggerPath, string id)
     {
-        if (string.IsNullOrEmpty(triggerPath) || !File.Exists(triggerPath))
-        {
-            return;
-        }
-
-        Files.PathGuard.CheckChain(triggerPath);
-        if (!string.Equals(TryReadId(triggerPath), id, StringComparison.OrdinalIgnoreCase) ||
-            File.ReadAllText(triggerPath) != JsonSerializer.Serialize(new TriggerContent { Id = id }))
-            throw new IOException("触发器已改变，拒绝清理");
-        File.Delete(triggerPath);
+        if (Check(triggerPath, id)) File.Delete(triggerPath);
     }
 }

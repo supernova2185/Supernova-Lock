@@ -1,8 +1,7 @@
+using Supernova.Platform.Windows.Services;
 using System.Diagnostics;
 using Supernova.Platform.Windows.Files;
 using Supernova.Core.Stores;
-using Supernova.Platform.Windows.Services;
-using Supernova.Platform.Windows.Shell;
 
 namespace Supernova.Platform.Windows.Installer;
 
@@ -78,12 +77,27 @@ public static class InstallService
 
     /// <summary>
     /// 卸载前置检查：账本仍有受保护项时阻止卸载，避免用户数据被留在保险库中。
-    /// 不修改任何文件或注册表。
+    /// 持互斥锁读取，不改动账本和注册表。
     /// </summary>
     public static UninstallCheck CheckUninstall(string? dataDirectory = null)
     {
-        var data = dataDirectory ?? DataDirectory;
-        var loaded = new LedgerStore(data).Load();
+        try
+        {
+            var data = dataDirectory ?? DataDirectory;
+            PathGuard.CheckChain(data);
+            var store = new LedgerStore(data);
+            using var lease = store.Enter();
+            return Inspect(store);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return new(false, [e.Message], "账本不可核对，禁止卸载");
+        }
+    }
+
+    private static UninstallCheck Inspect(LedgerStore store)
+    {
+        var loaded = store.Load();
         if (loaded.Problem != null)
             return new(false, [loaded.Problem], loaded.Problem);
         var ledger = loaded.Ledger;
@@ -98,29 +112,43 @@ public static class InstallService
     }
 
     /// <summary>执行安装：留痕 → 备份旧程序 → 复制文件 → 注册 HKCU → 清理备份。</summary>
-    public static async Task<OperationResult> InstallAsync(
+    public static Task<OperationResult> InstallAsync(
         string sourceDirectory,
         InstallOptions options,
         IProgress<string>? progress = null,
-        string? dataDirectory = null)
+        string? dataDirectory = null) =>
+        GuardAsync(() => InstallCoreAsync(sourceDirectory, options, progress, dataDirectory, new CurrentUserValues()));
+
+    private static async Task<OperationResult> GuardAsync(Func<Task<OperationResult>> action)
+    {
+        try { return await action(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return new(false, $"无法确认安装状态，请保留目录和意图记录：{e.Message}");
+        }
+    }
+
+    internal static async Task<OperationResult> InstallCoreAsync(string sourceDirectory, InstallOptions options,
+        IProgress<string>? progress, string? dataDirectory, IRegistryValues registry)
     {
         ArgumentNullException.ThrowIfNull(options);
 
         var data = NormalizeDataDirectory(dataDirectory);
         var installDir = DirectoryFor(data);
-        var uiPath = Path.Combine(installDir, UiName);
-        var cliPath = Path.Combine(installDir, CliName);
         var intentPath = IntentFor(data);
-        using var lease = new LedgerStore(data).Enter();
+        var store = new LedgerStore(data);
+        using var lease = store.Enter();
         var op = Guid.NewGuid().ToString("N");
 
         try
         {
+            store.RequireHealthy();
             var previousIntent = await InstallIntentStore.LoadAsync(intentPath);
+            if (previousIntent != null) ValidateIntent(previousIntent, data);
             if (previousIntent is not null
                 && !string.Equals(previousIntent.Status, "completed", StringComparison.OrdinalIgnoreCase))
             {
-                var recovered = await RollbackAsync(previousIntent, intentPath, progress, options.WriteRegistry);
+                var recovered = await RollbackAsync(previousIntent, intentPath, progress, options.WriteRegistry, registry);
                 if (!recovered.Success)
                 {
                     return recovered;
@@ -131,10 +159,10 @@ public static class InstallService
                 return new(false, "存在待核对的旧备份，已停止。");
             if (previousIntent is not null)
             {
-                await DeleteFileAsync(intentPath);
+                await DeleteFileAsync(intentPath, previousIntent.OperationId);
             }
 
-            new LedgerStore(data).RequireHealthy();
+            store.RequireHealthy();
             var source = Path.TrimEndingDirectorySeparator(Path.GetFullPath(sourceDirectory));
             if (PathGuard.Overlap(source, installDir)) throw new IOException("安装源与目标重叠");
             ReleaseFiles.Check(source);
@@ -151,7 +179,7 @@ public static class InstallService
 
             var intent = new InstallIntent
             {
-                Kind = "install",
+                Version = 2, Kind = "install-v2", WriteRegistry = options.WriteRegistry,
                 Status = "running",
                 SourceDirectory = source,
                 InstallDirectory = installDir,
@@ -161,15 +189,9 @@ public static class InstallService
                 AutoStart = options.WriteRegistry && options.AutoStart,
                 ContextMenu = options.WriteRegistry && options.ContextMenu,
                 TriggerAssociation = options.WriteRegistry && options.TriggerAssociation,
-                AutoStartWasEnabled = options.WriteRegistry && StartupService.IsEnabled(),
-                AutoStartCommand = options.WriteRegistry ? StartupService.GetCommand() : null,
-                ContextMenuWasEnabled = options.WriteRegistry && ContextMenuRegistration.IsEnabled(),
-                ContextMenuCommand = options.WriteRegistry ? ContextMenuRegistration.GetCommand() : null,
-                TriggerWasEnabled = options.WriteRegistry && TriggerAssociation.IsEnabled(),
-                TriggerCommand = options.WriteRegistry ? TriggerAssociation.GetCommand() : null,
-                UninstallEntryExisted = options.WriteRegistry && UninstallRegistration.IsEnabled(),
             };
-            intent.Steps.AddRange(["复制程序文件", "注册开机自启", "注册右键菜单", "注册触发器关联", "写入卸载入口"]);
+            RegistryJournal.Capture(intent, registry);
+            intent.Steps.AddRange(["复制程序文件", "逐值注册 HKCU"]);
             await InstallIntentStore.SaveAsync(intentPath, intent);
             progress?.Report("已记录安装意图。");
 
@@ -183,52 +205,15 @@ public static class InstallService
             ReleaseFiles.Check(installDir);
             await MarkStepAsync(intent, "复制程序文件", intentPath);
 
-            if (options.WriteRegistry)
-            {
-                if (options.AutoStart)
-                {
-                    var startup = StartupService.Enable(uiPath);
-                    if (!startup.Success)
-                    {
-                        throw new IOException($"写入开机自启失败：{startup.Message}");
-                    }
-
-                    await MarkStepAsync(intent, "注册开机自启", intentPath);
-                }
-
-                if (options.ContextMenu)
-                {
-                    if (!ContextMenuRegistration.Enable(uiPath))
-                    {
-                        throw new IOException("注册右键菜单失败（可能同路径已有其它程序菜单）");
-                    }
-
-                    await MarkStepAsync(intent, "注册右键菜单", intentPath);
-                }
-
-                if (options.TriggerAssociation)
-                {
-                    if (!TriggerAssociation.Enable(uiPath))
-                    {
-                        throw new IOException("注册触发器文件关联失败");
-                    }
-
-                    await MarkStepAsync(intent, "注册触发器关联", intentPath);
-                }
-
-                if (!UninstallRegistration.Enable(uiPath))
-                {
-                    throw new IOException("写入卸载入口失败");
-                }
-
-                await MarkStepAsync(intent, "写入卸载入口", intentPath);
-            }
-
+            await RegistryJournal.ApplyAsync(intent, intentPath, registry);
+            await MarkStepAsync(intent, "逐值注册 HKCU", intentPath);
+            RegistryJournal.CheckFinal(intent, registry);
+            store.RequireHealthy();
             intent.Status = "completed";
             await InstallIntentStore.SaveAsync(intentPath, intent);
             if (Directory.Exists(intent.BackupDirectory))
                 await Task.Run(() => ReleaseFiles.Cleanup(intent.BackupDirectory));
-            await DeleteFileAsync(intentPath);
+            await DeleteFileAsync(intentPath, op);
             progress?.Report("安装完成。");
             return new OperationResult(true, $"安装完成：{installDir}");
         }
@@ -240,11 +225,11 @@ public static class InstallService
             if (failed == null || failed.OperationId != op) return new(false, e.Message);
             if (failed.Status == "completed")
                 return new(false, $"已提交，备份清理未完成，请保留意图并人工核对：{e.Message}");
-            var rollback = await RollbackAsync(failed, intentPath, progress, options.WriteRegistry);
+            var rollback = await RollbackAsync(failed, intentPath, progress, options.WriteRegistry, registry);
 
             if (rollback.Success)
             {
-                await DeleteFileAsync(intentPath);
+                await DeleteFileAsync(intentPath, op);
             }
             else
             {
@@ -260,16 +245,20 @@ public static class InstallService
     }
 
     /// <summary>执行卸载：前置检查 → 留痕 → 备份程序 → 清 HKCU → 删备份；保留用户数据。</summary>
-    public static async Task<OperationResult> UninstallAsync(
+    public static Task<OperationResult> UninstallAsync(
         IProgress<string>? progress = null,
         string? dataDirectory = null,
-        bool writeRegistry = true)
+        bool writeRegistry = true) =>
+        GuardAsync(() => UninstallCoreAsync(progress, dataDirectory, writeRegistry, new CurrentUserValues()));
+
+    internal static async Task<OperationResult> UninstallCoreAsync(IProgress<string>? progress,
+        string? dataDirectory, bool writeRegistry, IRegistryValues registry)
     {
         var data = NormalizeDataDirectory(dataDirectory);
         var installDir = DirectoryFor(data);
-        var uiPath = Path.Combine(installDir, UiName);
         var intentPath = IntentFor(data);
-        using var lease = new LedgerStore(data).Enter();
+        var store = new LedgerStore(data);
+        using var lease = store.Enter();
         var op = Guid.NewGuid().ToString("N");
 
         var check = CheckUninstall(data);
@@ -285,11 +274,13 @@ public static class InstallService
 
         try
         {
+            store.RequireHealthy();
             var previousIntent = await InstallIntentStore.LoadAsync(intentPath);
+            if (previousIntent != null) ValidateIntent(previousIntent, data);
             if (previousIntent is not null
                 && !string.Equals(previousIntent.Status, "completed", StringComparison.OrdinalIgnoreCase))
             {
-                var recovered = await RollbackAsync(previousIntent, intentPath, progress, writeRegistry);
+                var recovered = await RollbackAsync(previousIntent, intentPath, progress, writeRegistry, registry);
                 if (!recovered.Success)
                 {
                     return recovered;
@@ -300,27 +291,21 @@ public static class InstallService
                 return new(false, "存在待核对的旧备份，已停止。");
             if (previousIntent is not null)
             {
-                await DeleteFileAsync(intentPath);
+                await DeleteFileAsync(intentPath, previousIntent.OperationId);
             }
 
             if (Directory.Exists(installDir)) ReleaseFiles.Check(installDir);
             if (!CheckUninstall(data).CanUninstall) throw new IOException("账本状态已变化，卸载中止");
             var intent = new InstallIntent
             {
-                Kind = "uninstall",
+                Version = 2, Kind = "uninstall-v2", WriteRegistry = writeRegistry,
                 Status = "running",
                 InstallDirectory = installDir,
                 OperationId = op,
                 BackupDirectory = BackupPath(op, data),
                 HadInstallDirectoryBefore = Directory.Exists(installDir),
-                AutoStartWasEnabled = writeRegistry && StartupService.IsEnabled(),
-                AutoStartCommand = writeRegistry ? StartupService.GetCommand() : null,
-                ContextMenuWasEnabled = writeRegistry && ContextMenuRegistration.IsEnabled(),
-                ContextMenuCommand = writeRegistry ? ContextMenuRegistration.GetCommand() : null,
-                TriggerWasEnabled = writeRegistry && TriggerAssociation.IsEnabled(),
-                TriggerCommand = writeRegistry ? TriggerAssociation.GetCommand() : null,
-                UninstallEntryExisted = writeRegistry && UninstallRegistration.IsEnabled(),
             };
+            RegistryJournal.Capture(intent, registry);
             intent.Steps.AddRange(["备份程序目录", "清理 HKCU 注册", "删除程序备份"]);
             await InstallIntentStore.SaveAsync(intentPath, intent);
             progress?.Report("已记录卸载意图。");
@@ -332,28 +317,17 @@ public static class InstallService
                 progress?.Report("已备份程序目录。");
             }
 
-            if (writeRegistry)
-            {
-                var cleared = UninstallRegistration.Disable()
-                    & ContextMenuRegistration.Disable()
-                    & TriggerAssociation.Disable()
-                    & StartupService.Disable().Success;
-
-                if (!cleared)
-                {
-                    throw new IOException("清理 HKCU 注册失败");
-                }
-
-                progress?.Report("已清理本软件的 HKCU 注册。");
-            }
-
+            await RegistryJournal.ApplyAsync(intent, intentPath, registry);
+            if (writeRegistry) progress?.Report("已清理本软件的 HKCU 注册。");
             await MarkStepAsync(intent, "清理 HKCU 注册", intentPath);
-
+            RegistryJournal.CheckFinal(intent, registry);
+            if (!CheckUninstall(data).CanUninstall)
+                throw new IOException("提交前账本已变化，停止卸载");
             intent.Status = "completed";
             await InstallIntentStore.SaveAsync(intentPath, intent);
             if (Directory.Exists(intent.BackupDirectory))
                 await Task.Run(() => ReleaseFiles.Cleanup(intent.BackupDirectory));
-            await DeleteFileAsync(intentPath);
+            await DeleteFileAsync(intentPath, op);
             progress?.Report("卸载完成。");
             return new OperationResult(true, "已卸载；账本、日志与保险库数据保持不变。");
         }
@@ -365,11 +339,11 @@ public static class InstallService
             if (failed == null || failed.OperationId != op) return new(false, e.Message);
             if (failed.Status == "completed")
                 return new(false, $"已提交，备份清理未完成，请保留意图并人工核对：{e.Message}");
-            var rollback = await RollbackAsync(failed, intentPath, progress, writeRegistry);
+            var rollback = await RollbackAsync(failed, intentPath, progress, writeRegistry, registry);
 
             if (rollback.Success)
             {
-                await DeleteFileAsync(intentPath);
+                await DeleteFileAsync(intentPath, op);
             }
             else
             {
@@ -413,31 +387,22 @@ public static class InstallService
         InstallIntent intent,
         string intentPath,
         IProgress<string>? progress,
-        bool writeRegistry)
+        bool writeRegistry, IRegistryValues registry)
     {
         try
         {
             var data = Path.GetDirectoryName(intentPath)!;
-            if (!Guid.TryParseExact(intent.OperationId, "N", out _) ||
-                intent.InstallDirectory != DirectoryFor(data) || intent.Kind is not ("install" or "uninstall") ||
-                intent.BackupDirectory != BackupPath(intent.OperationId, data))
-                return new(false, "旧意图或路径无法确认，已保留原目录");
-            PathGuard.CheckChain(intent.InstallDirectory);
-            PathGuard.CheckChain(intent.BackupDirectory);
+            ValidateIntent(intent, data);
+            if (intent.WriteRegistry && !writeRegistry)
+                throw new IOException("上次操作包含注册表变更，当前无法还原，请保留现场");
             if (Directory.Exists(intent.BackupDirectory)) ReleaseFiles.Check(intent.BackupDirectory);
             else if (intent.HadInstallDirectoryBefore && !Directory.Exists(intent.InstallDirectory))
                 return new(false, "备份缺失，不能确认回滚");
             if (intent.HadInstallDirectoryBefore && !Directory.Exists(intent.BackupDirectory)
                 && intent.CompletedSteps.Count > 0)
                 return new(false, "操作中断且备份无法确认，请核对。");
-            if (writeRegistry)
-            {
-                RestoreStartup(intent);
-                RestoreContextMenu(intent);
-                RestoreTrigger(intent);
-                RestoreUninstallEntry(intent);
-                progress?.Report("已恢复注册表到操作前状态。");
-            }
+            RegistryJournal.Rollback(intent, registry);
+            if (intent.WriteRegistry) progress?.Report("已逐项核对和恢复注册表。");
 
             if (Directory.Exists(intent.BackupDirectory))
             {
@@ -466,71 +431,15 @@ public static class InstallService
         }
     }
 
-    private static void RestoreStartup(InstallIntent intent)
+    private static void ValidateIntent(InstallIntent intent, string data)
     {
-        if (!intent.AutoStartWasEnabled)
-        {
-            StartupService.Disable();
-        }
-        else
-        {
-            StartupService.Enable(ExeFromCommand(intent.AutoStartCommand) ?? UiPath);
-        }
-    }
-
-    private static void RestoreContextMenu(InstallIntent intent)
-    {
-        if (!intent.ContextMenuWasEnabled)
-        {
-            ContextMenuRegistration.Disable();
-        }
-        else
-        {
-            ContextMenuRegistration.Enable(ExeFromCommand(intent.ContextMenuCommand) ?? UiPath);
-        }
-    }
-
-    private static void RestoreTrigger(InstallIntent intent)
-    {
-        if (!intent.TriggerWasEnabled)
-        {
-            TriggerAssociation.Disable();
-        }
-        else
-        {
-            TriggerAssociation.Enable(ExeFromCommand(intent.TriggerCommand) ?? UiPath);
-        }
-    }
-
-    private static void RestoreUninstallEntry(InstallIntent intent)
-    {
-        if (!intent.UninstallEntryExisted)
-        {
-            UninstallRegistration.Disable();
-        }
-        else
-        {
-            UninstallRegistration.Enable(UiPath);
-        }
-    }
-
-    /// <summary>从注册表命令行中取出第一个 exe 路径（兼容带引号与不带引号）。</summary>
-    private static string? ExeFromCommand(string? command)
-    {
-        if (string.IsNullOrWhiteSpace(command))
-        {
-            return null;
-        }
-
-        var text = command.TrimStart();
-        if (text.StartsWith('"'))
-        {
-            var end = text.IndexOf('"', 1);
-            return end > 1 ? text[1..end] : null;
-        }
-
-        var space = text.IndexOf(' ', StringComparison.Ordinal);
-        return space > 0 ? text[..space] : text;
+        if (!Guid.TryParseExact(intent.OperationId, "N", out _) ||
+            intent.InstallDirectory != DirectoryFor(data) ||
+            intent.BackupDirectory != BackupPath(intent.OperationId, data))
+            throw new IOException("旧意图或路径无法确认，已保留原目录");
+        RegistryJournal.Validate(intent);
+        PathGuard.CheckChain(intent.InstallDirectory);
+        PathGuard.CheckChain(intent.BackupDirectory);
     }
 
     private static async Task CopyDirectoryAsync(string source, string target, IProgress<string>? progress)
@@ -562,12 +471,11 @@ public static class InstallService
         }
     }
 
-    private static Task DeleteFileAsync(string path)
-        => Task.Run(() =>
-        {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-            }
-        });
+    private static async Task DeleteFileAsync(string path, string operation)
+    {
+        var disk = await InstallIntentStore.LoadAsync(path);
+        if (disk == null || disk.OperationId != operation || disk.Version != 2)
+            throw new IOException("安装意图已变化，保留现场");
+        File.Delete(path);
+    }
 }

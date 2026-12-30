@@ -138,7 +138,7 @@ public sealed class VaultServiceTests : IDisposable
         var hide = await _service.HideAsync(target);
 
         // 人为制造「搬运中」的中间态：假装上次操作崩在一半
-        hide.Item!.State = Supernova.Core.Models.LockState.Migrating;
+        hide.Item!.Begin("hide");
         _store.Save(_service.Ledger);
 
         var messages = await _service.HealAsync();
@@ -159,13 +159,13 @@ public sealed class VaultServiceTests : IDisposable
 
         // 模拟：数据被手工放回了原位，保险库残留失效
         await _service.RestoreAsync(hide.Item!.Id);
-        _service.Ledger.Items.Add(new Supernova.Core.Models.ProtectedItem
+        var interrupted = new Supernova.Core.Models.ProtectedItem
         {
-            Id = Guid.NewGuid().ToString(),
-            OriginalPath = target,
-            State = Supernova.Core.Models.LockState.Migrating,
-            VaultPath = Path.Combine(_root, ".snvault", "已丢失"),
-        });
+            OriginalPath = target, ObjectId = "00000001-0000000000000001-0000000000000001"
+        };
+        interrupted.VaultPath = Windows.Vault.VaultLayout.GetVaultPath(target, interrupted.Id);
+        interrupted.Begin("hide");
+        _service.Ledger.Items.Add(interrupted);
         _store.Save(_service.Ledger);
 
         var messages = await _service.HealAsync();

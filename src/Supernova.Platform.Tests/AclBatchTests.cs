@@ -214,6 +214,7 @@ public sealed class AclBatchTests : IDisposable
         var state = _store.RequireHealthy();
         state.Items.Single().Begin("hide");
         state.Items.Single().AclBackup = null;
+        state.Items.Single().AppliedAcl = null;
         _store.Save(state);
         var saved = File.ReadAllBytes(_store.LedgerPath);
         for (int i = 0; i < 2; i++)
@@ -228,6 +229,7 @@ public sealed class AclBatchTests : IDisposable
         // 仅在本用例还原刚才人为移除的字段。
         var repaired = Restart().RequireHealthy();
         repaired.Items.Single().AclBackup = item.AclBackup;
+        repaired.Items.Single().AppliedAcl = item.AppliedAcl;
         _store.Save(repaired);
         Assert.True((await new RecoveryService(Restart()).RestoreAsync(item.Id)).Success);
         await CheckFinished(item.Id);

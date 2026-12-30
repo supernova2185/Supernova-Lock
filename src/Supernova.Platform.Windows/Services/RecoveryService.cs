@@ -81,7 +81,7 @@ public sealed class RecoveryService(LedgerStore store)
             Id = m.Id, Kind = m.Kind, Mode = m.Mode, ObjectId = m.ObjectId,
             OriginalPath = m.OriginalPath, VaultPath = vault, CreatedAt = m.CreatedAt,
             TriggerPath = m.Mode == ProtectMode.Password ? VaultLayout.GetTriggerPath(m.OriginalPath) : null,
-            State = LockState.Failed, Note = "清单重建，仅供恢复内容，未恢复口令"
+            State = LockState.Failed, Note = ProtectedItem.RecoveryNote
         };
         PathGuard.CheckLayout(item);
         PathGuard.Verify(item, vault);

@@ -65,6 +65,19 @@ public sealed class InstallIntent
     /// <summary>操作前卸载入口是否存在。</summary>
     public bool UninstallEntryExisted { get; set; }
 
+    /// <summary>版本 2 的注册计划及已尝试写入的前缀长度，原值为空引用表示不存在。</summary>
+    [System.Text.Json.Serialization.JsonInclude]
+    internal List<RegistryChange> RegistryChanges { get; set; } = [];
+
+    /// <summary>是否包含注册表操作。</summary>
+    public bool WriteRegistry { get; set; }
+
+    /// <summary>即将或已经执行的注册项数量。</summary>
+    public int Attempted { get; set; }
+
+    /// <summary>用于识别意图意外损坏的内容摘要。</summary>
+    public string? Digest { get; set; }
+
     /// <summary>完整步骤列表。</summary>
     public List<string> Steps { get; set; } = [];
 
@@ -80,6 +93,15 @@ public static class InstallIntentStore
 {
     private static readonly JsonSerializerOptions _options = new() { WriteIndented = true };
 
+    private static string Digest(InstallIntent intent)
+    {
+        var saved = intent.Digest;
+        intent.Digest = null;
+        try { return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            JsonSerializer.SerializeToUtf8Bytes(intent, _options))); }
+        finally { intent.Digest = saved; }
+    }
+
     /// <summary>读取意图；内容损坏时阻止自动回滚。</summary>
     public static async Task<InstallIntent?> LoadAsync(string path)
     {
@@ -87,7 +109,12 @@ public static class InstallIntentStore
         {
             Files.PathGuard.CheckChain(path);
             var json = await File.ReadAllTextAsync(path);
-            return JsonSerializer.Deserialize<InstallIntent>(json, _options) ?? throw new IOException("意图为空");
+            var intent = JsonSerializer.Deserialize<InstallIntent>(json, _options) ?? throw new IOException("意图为空");
+            if (intent.Version == 2 && (intent.Digest != Digest(intent) ||
+                json != JsonSerializer.Serialize(intent, _options)))
+                throw new IOException("安装意图摘要或字段不一致");
+            if (intent.Version is not (1 or 2)) throw new IOException("未知安装意图版本");
+            return intent;
         }
         catch (FileNotFoundException) { return null; }
         catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException)
@@ -101,6 +128,14 @@ public static class InstallIntentStore
     {
         ArgumentNullException.ThrowIfNull(intent);
 
+        Files.PathGuard.CheckChain(path);
+        if (intent.Version == 2)
+        {
+            var previous = await LoadAsync(path);
+            if (previous?.Digest != intent.Digest || previous != null && previous.OperationId != intent.OperationId)
+                throw new IOException("安装意图已发生变化，停止覆盖");
+            intent.Digest = Digest(intent);
+        }
         var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         await using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
         {
@@ -108,6 +143,8 @@ public static class InstallIntentStore
             stream.Flush(true);
         }
         File.Move(temp, path, overwrite: true);
+        if (intent.Version == 2 && (await LoadAsync(path))?.Digest != intent.Digest)
+            throw new IOException("安装意图回读失败");
     }
 
     /// <summary>删除本软件自己的意图文件。</summary>

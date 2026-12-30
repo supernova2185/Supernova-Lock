@@ -59,12 +59,12 @@ public sealed class InstallServiceTests : IDisposable
     }
 
     [Fact]
-    public void 存在受保护项时阻止卸载()
+    public async Task 存在受保护项时阻止卸载()
     {
         var store = new LedgerStore(_data);
-        var ledger = store.Load().Ledger;
-        ledger.Items.Add(new ProtectedItem { OriginalPath = Path.Combine(_root, "keep-me") });
-        store.Save(ledger);
+        var target = Path.Combine(_root, "keep-me");
+        await File.WriteAllTextAsync(target, "keep");
+        Assert.True((await new Windows.Services.VaultService(store).HideAsync(target)).Success);
 
         var check = InstallService.CheckUninstall(_data);
 
@@ -177,7 +177,7 @@ public sealed class InstallServiceTests : IDisposable
         Assert.True((await InstallService.InstallAsync(_source, options, dataDirectory: _data)).Success);
         var op = Guid.NewGuid().ToString("N");
         string app = InstallService.DirectoryFor(_data), backup = Path.Combine(_data, "App.backup-" + op);
-        var intent = new InstallIntent { InstallDirectory = app, BackupDirectory = backup,
+        var intent = new InstallIntent { Version = 2, Kind = "install-v2", InstallDirectory = app, BackupDirectory = backup,
             OperationId = op, HadInstallDirectoryBefore = true, Status = "running" };
         await InstallIntentStore.SaveAsync(InstallService.IntentFor(_data), intent);
         Directory.Move(app, backup);

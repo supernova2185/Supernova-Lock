@@ -25,8 +25,12 @@ public sealed class LedgerStore
     public LedgerStore(string dataDirectory)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(dataDirectory);
-        DataDirectory = dataDirectory;
-        Directory.CreateDirectory(DataDirectory);
+        DataDirectory = Path.GetFullPath(dataDirectory);
+        if (!Directory.Exists(DataDirectory))
+        {
+            CheckLocation(DataDirectory);
+            Directory.CreateDirectory(DataDirectory);
+        }
     }
 
     public string DataDirectory { get; }
@@ -54,6 +58,7 @@ public sealed class LedgerStore
     public IDisposable Enter()
     {
         var path = Path.GetFullPath(LedgerPath) + ".lock";
+        CheckLocation(path);
         if (Held.Value == path) return new Lease(null);
         if (Held.Value != null) throw new IOException("不能同时操作两个数据目录");
         var file = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
@@ -63,6 +68,33 @@ public sealed class LedgerStore
 
     /// <summary>允许只读检查回退版本，禁止用过期备份继续写入。</summary>
     public LedgerLoadResult Load()
+    {
+        try
+        {
+            CheckLocation(DataDirectory);
+            return ReadCurrent();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return new(new Ledger(), false, null, $"账本位置或历史痕迹无法核对，已暂停写入：{e.Message}");
+        }
+    }
+
+    private static void CheckLocation(string path)
+    {
+        for (string? p = Path.GetFullPath(path); p != null; p = Path.GetDirectoryName(p))
+        {
+            try
+            {
+                if (File.GetAttributes(p).HasFlag(FileAttributes.ReparsePoint))
+                    throw new IOException("账本路径包含重解析点");
+            }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
+        }
+    }
+
+    private LedgerLoadResult ReadCurrent()
     {
         var primary = TryRead(LedgerPath, out var problem);
         if (primary != null)
@@ -74,15 +106,29 @@ public sealed class LedgerStore
         {
             var path = Path.Combine(DataDirectory, BackupName(i));
             var backup = TryRead(path, out var error);
-            if (backup != null) return new(backup, true, path, "正在查看旧备份，须先核对数据，已停止自动写入");
+            if (backup != null) return new(backup, true, path, (problem ?? "主账本缺失") + "。旧备份只读，已停止自动写入");
             problem ??= error;
         }
-        if (problem == null && Directory.EnumerateFileSystemEntries(DataDirectory)
-            .Select(Path.GetFileName).Any(name => name != "ledger.json.lock" &&
-                (name!.StartsWith("ledger.json.", StringComparison.OrdinalIgnoreCase) ||
-                 name is "settings.json" or "acl-recovery" ||
-                 (name == "logs" && Directory.EnumerateFileSystemEntries(Path.Combine(DataDirectory, "logs")).Any()))))
-            problem = "发现历史记录但主账本缺失，请先核对";
+        if (problem == null)
+        {
+            foreach (var entry in Directory.EnumerateFileSystemEntries(DataDirectory))
+            {
+                var name = Path.GetFileName(entry);
+                if (name.Equals("ledger.json.lock", StringComparison.OrdinalIgnoreCase) && File.Exists(entry)) continue;
+                CheckLocation(entry);
+                if (name.StartsWith("ledger.json.", StringComparison.OrdinalIgnoreCase) ||
+                    name.StartsWith("review-", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("settings.json", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("acl-recovery", StringComparison.OrdinalIgnoreCase) ||
+                    ((name.Equals("logs", StringComparison.OrdinalIgnoreCase) ||
+                      name.Equals("session", StringComparison.OrdinalIgnoreCase)) &&
+                        Directory.EnumerateFileSystemEntries(entry).Any()))
+                {
+                    problem = "发现历史记录但主账本缺失，已暂停写入和卸载，请先核对";
+                    break;
+                }
+            }
+        }
         return new(new Ledger(), false, null, problem);
     }
 
@@ -102,10 +148,14 @@ public sealed class LedgerStore
         if (old.SourcePath != LedgerPath || old.Ledger.Revision != 0 || preview.Snapshot != old.Ledger.Snapshot ||
             preview.Items.Any(i => i.ObjectId == null) || preview.Items.Count != old.Ledger.Items.Count)
             throw new IOException("旧版账本已变化，重新核对");
+        Validate(preview);
         var dir = Directory.CreateDirectory(Path.Combine(DataDirectory, "review-" + Guid.NewGuid().ToString("N")));
         foreach (var file in Directory.EnumerateFiles(DataDirectory, "ledger.json*"))
             if (file != LedgerPath + ".lock")
+            {
+                CheckLocation(file);
                 File.Copy(file, Path.Combine(dir.FullName, Path.GetFileName(file)), false);
+            }
         Commit(preview, old.Ledger);
     }
 
@@ -148,7 +198,10 @@ public sealed class LedgerStore
                 for (int i = MaxBackups; i >= 2; i--)
                 {
                     var old = Path.Combine(DataDirectory, BackupName(i - 1));
-                    if (File.Exists(old)) File.Move(old, Path.Combine(DataDirectory, BackupName(i)), true);
+                    CheckLocation(old);
+                    var next = Path.Combine(DataDirectory, BackupName(i));
+                    CheckLocation(next);
+                    if (File.Exists(old)) File.Move(old, next, true);
                 }
                 File.Replace(tmp, LedgerPath, Path.Combine(DataDirectory, BackupName(1)));
             }
@@ -169,7 +222,7 @@ public sealed class LedgerStore
     private static string Fingerprint(byte[] bytes) =>
         Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
 
-    private static void Validate(Ledger ledger)
+    private static void Validate(Ledger ledger, bool legacy = false)
     {
         if (ledger.Version != Ledger.CurrentVersion || ledger.Revision < 0 || ledger.Master == null ||
             ledger.Items == null || ledger.Master.Enabled && new[] { ledger.Master.Salt, ledger.Master.Verifier,
@@ -183,11 +236,9 @@ public sealed class LedgerStore
                 string.IsNullOrWhiteSpace(i.OriginalPath) || !Path.IsPathFullyQualified(i.OriginalPath) ||
                 !paths.Add(Path.GetFullPath(i.OriginalPath)) || !Enum.IsDefined(i.Mode) ||
                 !Enum.IsDefined(i.Kind) || !Enum.IsDefined(i.State) || !Enum.IsDefined(i.PasswordSource) ||
-                !DateTimeOffset.TryParse(i.CreatedAt, out _) || !DateTimeOffset.TryParse(i.UpdatedAt, out _) ||
-                i.Mode == ProtectMode.Timer && !DateTimeOffset.TryParse(i.UnlockAt, out _) ||
-                i.Mode == ProtectMode.Password && i.State == LockState.Unlocked &&
-                    !DateTimeOffset.TryParse(i.SessionExpiresAt, out _))
-                throw new IOException("账本条目无效或重复，请先核对");
+                !DateTimeOffset.TryParse(i.CreatedAt, out _) || !DateTimeOffset.TryParse(i.UpdatedAt, out _))
+                throw new IOException($"账本条目 #{ids.Count} 无效或重复，请先核对");
+            if (!legacy) ItemValidation.Check(i, ledger.Master.Enabled);
         }
     }
 
@@ -196,17 +247,31 @@ public sealed class LedgerStore
         problem = null;
         try
         {
+            CheckLocation(path);
             var bytes = File.ReadAllBytes(path);
             using var doc = JsonDocument.Parse(bytes);
             var root = doc.RootElement;
             if (!root.TryGetProperty("Version", out _) || !root.TryGetProperty("Master", out var master) ||
                 !master.TryGetProperty("Enabled", out _) ||
                 !root.TryGetProperty("Items", out var items)) throw new JsonException();
+            static void Unique(JsonElement element)
+            {
+                var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var p in element.EnumerateObject())
+                    if (!names.Add(p.Name)) throw new IOException("账本字段重复");
+            }
+            Unique(root);
+            Unique(master);
+            int index = 0;
             foreach (var entry in items.EnumerateArray())
+            {
+                index++;
+                Unique(entry);
                 foreach (var name in new[] { "Id", "Mode", "State", "Kind", "OriginalPath", "CreatedAt", "UpdatedAt" })
-                    if (!entry.TryGetProperty(name, out _)) throw new JsonException();
+                    if (!entry.TryGetProperty(name, out _)) throw new IOException($"条目 #{index} 缺少 {name}");
+            }
             var ledger = JsonSerializer.Deserialize<Ledger>(bytes, _serializerOptions) ?? throw new JsonException();
-            Validate(ledger);
+            Validate(ledger, legacy: ledger.Revision == 0);
             ledger.Snapshot = Fingerprint(bytes);
             return ledger;
         }

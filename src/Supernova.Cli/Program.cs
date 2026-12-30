@@ -545,8 +545,14 @@ internal static class Program
         Console.WriteLine($"条目数：{ledger.Items.Count}");
 
         var missing = 0;
+        var unresolved = false;
         foreach (var item in ledger.Items)
         {
+            if (item.State is LockState.Failed or LockState.Migrating)
+            {
+                unresolved = true;
+                Console.WriteLine($"⚠️  待核对：{item.Id} {item.Mode} {item.LastError ?? item.Note}");
+            }
             var inOriginal = File.Exists(item.OriginalPath) || Directory.Exists(item.OriginalPath);
             var inVault = !string.IsNullOrEmpty(item.VaultPath)
                           && (File.Exists(item.VaultPath) || Directory.Exists(item.VaultPath));
@@ -575,7 +581,7 @@ internal static class Program
 
         if (result.Problem != null) return 1;
         Console.WriteLine(missing == 0 ? "✅ 未发现数据不可达的条目。" : $"❌ 发现 {missing} 条数据不可达条目。");
-        return missing == 0 && expired == 0 ? 0 : 1;
+        return missing == 0 && expired == 0 && !unresolved ? 0 : 1;
     }
 
     private static int Recover(LedgerStore store, string[] args)

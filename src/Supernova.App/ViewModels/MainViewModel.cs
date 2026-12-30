@@ -358,7 +358,7 @@ public sealed class ItemRow
         State = EnumText.ToDisplay(item.State),
         OriginalPath = item.OriginalPath,
         Kind = item.Kind == ItemKind.Directory ? "文件夹" : "文件",
-        Note = item.Note ?? item.LastError ?? string.Empty,
+        Note = item.LastError ?? item.Note ?? string.Empty,
         UnlockAt = string.IsNullOrEmpty(item.UnlockAt) ? "-" : DateTimeOffset.TryParse(item.UnlockAt, out var time) ? time.ToString("yyyy-MM-dd HH:mm") : "待核对",
         CanRestore = item.Mode is ProtectMode.Hidden or ProtectMode.Timer
                      or ProtectMode.ReadOnly or ProtectMode.HiddenLocked or ProtectMode.Password,

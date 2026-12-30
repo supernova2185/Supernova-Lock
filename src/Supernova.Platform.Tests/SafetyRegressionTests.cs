@@ -22,12 +22,28 @@ public sealed class SafetyRegressionTests : IDisposable
         return path;
     }
 
+    private static ProtectedItem Fixture(string path, ProtectMode mode = ProtectMode.Hidden)
+    {
+        // 结构完整但身份不匹配，恢复必须拒绝，不能改动真实样本。
+        var item = new ProtectedItem { OriginalPath = path, Kind = ItemKind.File, Mode = mode,
+            ObjectId = "00000001-0000000000000001-0000000000000001" };
+        if (mode == ProtectMode.Hidden) item.VaultPath = VaultLayout.GetVaultPath(path, item.Id);
+        else
+        {
+            item.AclBackup = Convert.ToBase64String(new FileInfo(path).GetAccessControl().GetSecurityDescriptorBinaryForm());
+            item.AppliedAcl = "D:(D;;FR;;;BU)";
+            item.OriginalAttributes = (int)File.GetAttributes(path);
+            if (mode == ProtectMode.Timer) item.UnlockAt = DateTimeOffset.Now.AddHours(1).ToString("O");
+        }
+        return item;
+    }
+
     [Fact]
     public void 旧快照拒绝写入_无变化不轮转()
     {
         var a = _store.Load().Ledger;
         var b = _store.Load().Ledger;
-        a.Items.Add(new ProtectedItem { OriginalPath = Sample() });
+        a.Items.Add(Fixture(Sample()));
         _store.Save(a);
         _store.Save(a);
         Assert.False(File.Exists(_store.LedgerPath + ".bak1"));
@@ -52,7 +68,7 @@ public sealed class SafetyRegressionTests : IDisposable
     {
         _store.InitializeIfNew();
         var ledger = _store.RequireHealthy();
-        ledger.Items.Add(new ProtectedItem { OriginalPath = Sample() });
+        ledger.Items.Add(Fixture(Sample()));
         _store.Save(ledger);
         File.WriteAllText(_store.LedgerPath, "{");
         Assert.True(_store.Load().RecoveredFromBackup);
@@ -64,9 +80,8 @@ public sealed class SafetyRegressionTests : IDisposable
     public async Task 原位锁不被自愈清理_单项失败不动其他项()
     {
         var l = _store.Load().Ledger;
-        l.Items.Add(new ProtectedItem { OriginalPath = Sample("a"), Mode = ProtectMode.ReadOnly });
-        l.Items.Add(new ProtectedItem { OriginalPath = Sample("b"), Mode = ProtectMode.Timer,
-            UnlockAt = DateTimeOffset.Now.AddHours(1).ToString("O") });
+        l.Items.Add(Fixture(Sample("a"), ProtectMode.ReadOnly));
+        l.Items.Add(Fixture(Sample("b"), ProtectMode.Timer));
         _store.Save(l);
         var initial = File.ReadAllBytes(_store.LedgerPath);
         Assert.Empty(await new VaultService(_store).HealAsync());

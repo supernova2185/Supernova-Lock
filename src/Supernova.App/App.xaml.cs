@@ -42,7 +42,13 @@ public partial class App : Application
         };
         SupernovaPaths.EnsureCreated();
         var initial = new LedgerStore(SupernovaPaths.DataDirectory);
-        initial.InitializeIfNew();
+        try { initial.InitializeIfNew(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            MessageBox.Show(ex.Message, "账本只读，无法初始化，已停止启动");
+            Shutdown();
+            return;
+        }
         if (initial.Load().Problem is string problem)
         {
             MessageBox.Show(problem, "账本只读，已暂停自动操作");
@@ -292,7 +298,7 @@ public partial class App : Application
         }
         catch (Exception ex) { warning = "检查或回锁失败：" + ex.Message; }
         if (warning != null && MessageBox.Show(warning + "\n仍要退出？选择否可保留守护并重试。",
-            "尚有未完成的任务", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+            "尚有未完成的任务", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
             return;
         _heartbeat.Stop();
         _ready?.Dispose();
